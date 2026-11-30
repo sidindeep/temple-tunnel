@@ -18,6 +18,7 @@
         <nav>
           <button class="nav active" data-page="home"><span>◈</span> Главная</button>
           <button class="nav" data-page="connection"><span>⏣</span> Управление подключением</button>
+          <button class="nav" data-page="speed"><span>⇅</span> Скорость и стабильность</button>
           <button class="nav" data-page="subscription"><span>⌁</span> Подписка</button>
           <button class="nav" data-page="routing"><span>⇄</span> Маршруты и DNS</button>
           <button class="nav" data-page="logs"><span>≡</span> Журнал</button>
@@ -43,7 +44,6 @@
           <div class="dashboard">
             <section class="panel home-servers">
               <div class="panel-heading"><h2>Серверы</h2><span id="homeServerCount" class="panel-meta"></span></div>
-              <input id="serverSearch" type="search" placeholder="Поиск серверов" aria-label="Поиск серверов" autocomplete="off" />
               <div id="homeSubscriptionName" class="active-subscription-name"></div>
               <label class="connection-strategy" for="connectionStrategy">Подключение
                 <select id="connectionStrategy">
@@ -51,9 +51,20 @@
                   <option value="manual">Только выбранный сервер</option>
                 </select>
               </label>
+              <div id="homeSpeedTest" class="home-speed-test">
+                <label for="homeSpeedMode">Проверка скорости · время на сервер</label>
+                <select id="homeSpeedMode"><option value="quick">Быстрый · до 30 с</option><option value="full">Полный · до 85 с</option></select>
+                <div class="speed-actions">
+                  <button id="homeSpeedButton" class="secondary" type="button" disabled>Проверить скорость</button>
+                  <button id="homeSpeedCancel" class="secondary" type="button" hidden>Отмена</button>
+                  <button id="homeGoogleRegionButton" class="secondary" type="button" disabled>Страна по Google</button>
+                  <button id="homeGoogleRegionCancel" class="secondary" type="button" hidden>Отменить проверку страны</button>
+                </div>
+                <p id="homeSpeedResult" class="helper" role="status" aria-live="polite">Отметьте серверы для последовательной проверки.</p>
+                <p id="homeGoogleRegionStatus" class="helper" role="status" hidden></p>
+              </div>
               <div id="homeServerList" class="server-list"></div>
               <div id="homeEmptyServers" class="empty-state compact" role="status"></div>
-              <button id="homeSubscriptionsButton" class="secondary" type="button">Мои подписки</button>
             </section>
             <section class="panel home-connection">
               <label class="home-mode" for="homeMode">Режим туннелирования
@@ -70,15 +81,40 @@
                 <strong id="homeConnectionStatus" role="status" aria-live="polite">Не подключено</strong>
                 <p id="homeConnectionHint" class="helper"></p>
               </div>
+              <dl id="homeSession" class="home-session" aria-label="Статистика VPN-сессии" hidden>
+                <div><dt>Скачивание</dt><dd id="sessionDownload">—</dd></div>
+                <div><dt>Отдача</dt><dd id="sessionUpload">—</dd></div>
+                <div><dt>Трафик за сессию</dt><dd id="sessionTraffic">—</dd></div>
+                <div><dt>Время работы</dt><dd id="sessionDuration">—</dd></div>
+                <div class="session-exit"><dt>Выход VPN</dt><dd id="sessionExit">—</dd></div>
+              </dl>
               <div class="home-selected-server">
                 <div id="homeServerFlag" class="server-flag">◌</div>
                 <strong id="homeServerName">Сервер не выбран</strong>
                 <span id="homeServerDetails" class="helper">Добавьте подписку</span>
                 <button id="homePingButton" class="primary" type="button" disabled>Тест пинга</button>
                 <button id="homeManageButton" class="home-manage" type="button">Управление подключением →</button>
+                <button id="homeSubscriptionsButton" class="home-manage" type="button">Мои подписки →</button>
               </div>
             </section>
           </div>
+        </section>
+
+        <section id="speedPage" class="page">
+          <section class="panel speed-panel">
+                <h2>Проверка серверов подписки</h2>
+                <div class="speed-selection-heading"><button id="speedPingButton" class="secondary" type="button">Тест пинга</button><span id="speedSelectionCount" class="helper">Серверы не выбраны</span></div>
+                <p class="helper">1. Проверьте пинг. 2. Отметьте серверы ниже. 3. Запустите одну проверку — серверы пройдут её по очереди.</p>
+                <div class="speed-test" id="speedTest">
+                  <label for="speedMode">Скорость и стабильность · LibreSpeed</label>
+                  <select id="speedMode"><option value="quick">Быстрый · до 30 с</option><option value="full">Полный · до 85 с</option></select>
+                  <div class="speed-actions"><button id="speedStart" class="secondary" type="button" disabled>Проверить выбранные</button><button id="speedCancel" class="secondary" type="button" hidden>Отмена</button></div>
+                  <p id="speedResult" class="helper" role="status" aria-live="polite">Добавьте подписку для проверки.</p>
+                  <div id="speedServerList" class="speed-server-list" aria-label="Выбор серверов для проверки скорости"></div>
+                  <ul id="speedResults" class="speed-results" aria-label="Результаты проверки серверов"></ul>
+                  <p class="helper">Время на один сервер. Быстрый: по 4 с без оценки стабилизации. Полный: прогрев до выравнивания скорости (до 12 с), затем по 10 с замера. Отдача в 3 потока. Точка: Франкфурт, Clouvider. Тест расходует трафик и загружает канал.</p>
+                </div>
+          </section>
         </section>
 
         <section id="connectionPage" class="page">
@@ -158,6 +194,7 @@
                 <button id="revealButton" type="button" class="icon-button" title="Показать или скрыть ключ" aria-label="Показать или скрыть ключ">◉</button>
               </div>
               <div class="subscription-form-actions">
+                <button id="pasteSubscriptionButton" class="secondary" type="button">Вставить из буфера</button>
                 <button id="importTextButton" class="secondary" type="button">Из файла</button>
                 <button id="importQrButton" class="secondary" type="button">QR из картинки</button>
                 <button id="subscriptionSubmitButton" class="primary" type="submit">Добавить и загрузить серверы</button>
@@ -186,7 +223,7 @@
               <option value="google">Google · DNS over HTTPS</option>
               <option value="quad9">Quad9 · DNS over HTTPS</option>
             </select>
-            <p class="helper">Доменные правила применяются и к DNS; правила IP-подсетей — к соединениям. В режиме «Только выбранные» DNS общей службы Windows идёт через VPN, кроме доменных исключений: служба не передаёт имя запросившего приложения. Приложения с собственным зашифрованным DNS могут обходить доменные правила.</p>
+            <p class="helper">Политика DNS меняет разрешение имён. Прямые маршруты для российских сайтов остаются в силе. Приложения с собственным зашифрованным DNS используют маршрут самого приложения.</p>
             <label for="dnsPolicy">Куда отправлять DNS</label>
             <select id="dnsPolicy"><option value="routing">Следовать правилам маршрутизации</option><option value="vpn">Все публичные DNS-запросы через VPN</option></select>
             <label for="ipv6Policy">IPv6 при работающем VPN</label>
@@ -198,6 +235,9 @@
             <p class="helper">При блокировке без VPN системный DNS также закрыт: у прямых приложений могут временно не открываться новые домены. Служебные соединения клиента и VPN-ядер разрешены для восстановления. Kill switch этой версии ещё требует проверки сетевых пакетов на Windows с правами администратора.</p>
             <button id="diagnoseNetworkButton" class="secondary" type="button">Проверить DNS и соединение</button>
             <p id="networkDiagnostics" class="helper" role="status"></p>
+            <button id="leakTestButton" class="secondary" type="button" aria-describedby="leakTestHelp">Проверить утечки IPv4, IPv6 и DNS</button>
+            <p id="leakTestHelp" class="helper">Тестовые запросы Windows и VPN к Cloudflare и Akamai. Проверка охватывает системный DNS и запросы curl.exe. У браузера и других приложений могут быть свои маршруты и DNS.</p>
+            <p id="leakTestResult" class="helper" role="status"></p>
             <button id="saveRoutingButton" class="primary" type="submit">Сохранить и применить</button>
             <p class="helper">При активном VPN применение изменений переподключит туннель.</p>
             <div id="routingStatus" role="status" aria-live="polite"></div>
@@ -205,21 +245,114 @@
         </section>
 
         <section id="logsPage" class="page">
-          <section class="panel form-panel">
-            <h2>Обновления</h2>
-            <p class="helper">Выберите подписанный пакет обновления. Подпись и контрольные суммы проверяются до установки. Предыдущую версию можно восстановить.</p>
-            <button id="installUpdateButton" class="secondary" type="button">Выбрать пакет обновления</button>
-            <button id="rollbackUpdateButton" class="secondary" type="button">Откатить обновление</button>
-            <p id="updateStatus" class="helper" role="status"></p>
+          <section class="panel active-connections" aria-labelledby="activeConnectionsTitle">
+            <div class="panel-heading">
+              <h2 id="activeConnectionsTitle">Активные соединения</h2>
+              <span id="activeConnectionsCount" class="helper" hidden></span>
+            </div>
+            <p id="activeConnectionsStatus" class="helper" role="status">Загружаем соединения…</p>
+            <div id="activeConnectionsList" class="active-connections-list" role="region" aria-label="Список активных соединений через TUN" tabindex="0" hidden>
+              <table class="active-connections-table">
+                <thead><tr>
+                  <th scope="col">Приложение</th><th scope="col">Домен или IP</th><th scope="col">Протокол</th>
+                  <th scope="col">Маршрут</th><th scope="col">Правило</th>
+                </tr></thead>
+                <tbody id="activeConnectionsRows"></tbody>
+              </table>
+            </div>
+          </section>
+          <section class="panel route-preview" aria-labelledby="routePreviewTitle">
+            <h2 id="routePreviewTitle">Проверить маршрут</h2>
+            <form id="routePreviewForm">
+              <div class="route-preview-fields">
+                <label>Домен или IP
+                  <input id="routePreviewDestination" required maxlength="253" placeholder="example.com" autocomplete="off" spellcheck="false">
+                </label>
+                <label>IP назначения, если известен
+                  <input id="routePreviewAddress" maxlength="64" placeholder="Для проверки домена" autocomplete="off" spellcheck="false">
+                </label>
+                <label>Приложение
+                  <input id="routePreviewApplication" list="routePreviewApplications" maxlength="1024" placeholder="Имя EXE или полный путь" autocomplete="off" spellcheck="false">
+                  <datalist id="routePreviewApplications"></datalist>
+                </label>
+                <div class="route-preview-network">
+                  <label>Протокол
+                    <select id="routePreviewProtocol">
+                      <option value="tcp">TCP</option><option value="udp">UDP</option>
+                      <option value="quic">QUIC / HTTP/3</option><option value="dns">DNS</option>
+                    </select>
+                  </label>
+                  <label>Порт
+                    <input id="routePreviewPort" type="number" min="1" max="65535" placeholder="443">
+                  </label>
+                </div>
+              </div>
+              <button id="routePreviewButton" class="secondary" type="submit">Проверить</button>
+              <p class="helper">Прогноз для трафика через TUN. Для доменного правила ядро должно видеть домен. Проверка не открывает сайт.</p>
+              <p id="routePreviewResult" role="status" hidden></p>
+            </form>
+          </section>
+          <section class="panel journal-activity" aria-labelledby="journalActivityTitle">
+            <div class="panel-heading">
+              <h2 id="journalActivityTitle">Последние 15 минут</h2>
+              <div class="journal-actions">
+                <span id="journalActivityRange"></span>
+                <button id="exportJournalActivityButton" class="secondary" type="button">Экспорт 15 минут</button>
+              </div>
+            </div>
+            <p class="helper">Сбросы, отказы и тайм-ауты соединений sing-box за текущий запуск.</p>
+            <p id="journalActivityExportStatus" class="helper" role="status" hidden></p>
+            <p id="journalActivityStatus" class="helper" role="status">Загружаем сводку…</p>
+            <div id="journalActivityData" hidden>
+              <label class="journal-filter" for="journalFailureFilter">
+                Тип сбоя
+                <select id="journalFailureFilter"><option value="all">Все типы</option></select>
+              </label>
+              <div class="journal-legend">
+                <span class="journal-legend-failures">Соединения со сбоями <strong id="journalActivityTotal">0</strong></span>
+                <span class="journal-legend-vpn">События VPN <strong id="journalVpnTotal">0</strong></span>
+                <span class="journal-legend-outage">Недоступность VPN <strong id="journalOutageDuration">0 с</strong></span>
+              </div>
+              <ol id="journalTimeline" class="journal-timeline" aria-label="Поминутная шкала"></ol>
+              <div id="journalOutageTrack" class="journal-outage-track" aria-hidden="true"></div>
+              <div id="journalAxis" class="journal-axis" aria-hidden="true"></div>
+              <details id="journalOutages" class="journal-events" hidden>
+                <summary>Интервалы недоступности VPN</summary>
+                <ol id="journalOutageList"></ol>
+              </details>
+              <details id="journalEvents" class="journal-events" hidden>
+                <summary>Время и описание событий VPN</summary>
+                <ol id="journalEventList"></ol>
+              </details>
+              <details id="journalBlocks" class="journal-events" hidden>
+                <summary>Блокировки правилами <strong id="journalBlockCount">0</strong></summary>
+                <ol id="journalBlockList"></ol>
+              </details>
+              <table id="journalApplications" class="journal-applications" aria-label="Соединения со сбоями по приложениям" hidden>
+                <thead>
+                  <tr><th scope="col">Приложение</th><th scope="col">Напрямую</th><th scope="col">Через VPN</th><th scope="col">Маршрут неизвестен</th><th scope="col">Всего</th></tr>
+                </thead>
+                <tbody id="journalApplicationRows"></tbody>
+              </table>
+              <p id="journalActivityEmpty" class="helper">Сбоев отдельных соединений за этот период нет.</p>
+            </div>
           </section>
           <section class="panel logs-panel">
             <div class="panel-heading">
               <div><p class="eyebrow">ДИАГНОСТИКА</p><h2>Журнал подключения</h2></div>
-              <div><button id="openLogsButton" class="secondary" type="button">Открыть папку</button>
+              <div class="journal-actions"><button id="openLogsButton" class="secondary" type="button">Открыть папку</button>
               <button id="exportLogsButton" class="secondary" type="button">Экспорт журнала</button></div>
             </div>
             <p>Журнал на диске зашифрован. Экспорт создаёт очищенную текстовую копию.</p>
             <pre id="logOutput">Записей пока нет.</pre>
+          </section>
+          <section class="panel form-panel">
+            <h2>Обновления</h2>
+            <p class="helper">Если доступна новая версия, приложение спросит, скачивать ли её и запускать установку.</p>
+            <button id="checkUpdateButton" class="secondary" type="button">Проверить обновления</button>
+            <button id="installUpdateButton" class="secondary" type="button">Выбрать пакет обновления</button>
+            <button id="rollbackUpdateButton" class="secondary" type="button">Откатить обновление</button>
+            <p id="updateStatus" class="helper" role="status"></p>
           </section>
         </section>
         <div id="warningBanner" class="warning-banner" role="status" aria-live="polite" hidden>

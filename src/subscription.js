@@ -1,12 +1,19 @@
 const crypto = require('node:crypto');
 const { version: APP_VERSION } = require('../package.json');
+const { subscriptionDeviceHeaders } = require('./subscription-device');
 
 const MAX_SUBSCRIPTION_BYTES = 5 * 1024 * 1024;
 const MAX_SOURCE_BYTES = 256 * 1024;
+const NIL_VLESS_ID = '00000000-0000-0000-0000-000000000000';
+const DEVICE_REQUIRED = 'SUBSCRIPTION_DEVICE_REQUIRED';
 const SUPPORTED_TRANSPORTS = new Set(['tcp', 'grpc', 'ws', 'websocket', 'httpupgrade', 'http', 'h2', 'xhttp', 'hysteria2']);
 
 function isSupportedTransport(transport) {
   return SUPPORTED_TRANSPORTS.has(String(transport || 'tcp').toLowerCase());
+}
+
+function isVlessPlaceholder(uuid) {
+  return uuid === NIL_VLESS_ID;
 }
 
 function parseXhttpExtra(value) {
@@ -53,6 +60,22 @@ function safeDecode(value, fallback = '') {
   }
 }
 
+function normalizeSubscriptionSource(source) {
+  const text = String(source || '').replace(/^\uFEFF/, '').trim();
+  if (Buffer.byteLength(text, 'utf8') > MAX_SOURCE_BYTES) {
+    throw new Error('Ссылка или VLESS-ключ слишком большие.');
+  }
+  if (/^happ\\?:\/\/crypt(?:o|\d+)?(?:\/|$)/i.test(text)) {
+    throw new Error('Это зашифрованная подписка Happ. Запросите у провайдера обычную HTTPS-ссылку подписки или VLESS-ключ для стороннего клиента.');
+  }
+  if (!/^happ:\/\/add\//i.test(text)) return text;
+  const payload = text.slice('happ://add/'.length);
+  const supported = /^(?:https|vless|hysteria2|hy2):\/\/\S+$/i;
+  const unwrapped = supported.test(payload) ? payload : safeDecode(payload);
+  if (!supported.test(unwrapped)) throw new Error('Ссылка открытия Happ не содержит HTTPS-подписку или поддерживаемый ключ.');
+  return unwrapped;
+}
+
 function isValidRealityPublicKey(value) {
   if (!/^[A-Za-z0-9_-]{43}=?$/.test(value || '')) return false;
   try {
@@ -80,6 +103,13 @@ function parseVlessUri(uri) {
   const port = Number(url.port || 443);
   if (!uuid || !url.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('VLESS-профиль не содержит корректный UUID, адрес или порт.');
+  }
+  if (isVlessPlaceholder(uuid)) {
+    const notice = safeDecode(url.hash.slice(1));
+    if (/(?:отсутствуют данные устройства|missing device (?:data|information))[^\r\n]*\bhwid\b/i.test(notice)) {
+      throw Object.assign(new Error('Подписка требует регистрации устройства по HWID.'), { code: DEVICE_REQUIRED });
+    }
+    throw new Error('Подписка вернула служебную заглушку с нулевым UUID. Запросите у провайдера VLESS-ключ или HTTPS-подписку для сторонних клиентов.');
   }
 
   const q = url.searchParams;
@@ -168,12 +198,12 @@ function parseSubscription(body) {
       ids.add(server.id); servers.push(server);
     } catch (error) {
       skipped++;
-      errors.push(error.message);
+      errors.push(error);
     }
   }
 
   if (!servers.length) {
-    throw new Error(errors[0] || 'В подписке нет серверов VLESS или Hysteria 2.');
+    throw errors.find(error => error.code === DEVICE_REQUIRED) || errors[0] || new Error('В подписке нет серверов VLESS или Hysteria 2.');
   }
   Object.defineProperty(servers, 'importReport', { value: { skipped, duplicates } });
   return servers;
@@ -192,48 +222,71 @@ function parseSubscriptionMetadata(headers) {
   return metadata;
 }
 
-async function downloadSubscription(subscriptionUrl, fetchImpl = require('./bootstrap-dns').fetchWithProtection) {
-  if (Buffer.byteLength(String(subscriptionUrl || ''), 'utf8') > MAX_SOURCE_BYTES) {
-    throw new Error('Ссылка или VLESS-ключ слишком большие.');
+async function readSubscriptionResponse(url, fetchImpl, signal, deviceHeaders) {
+  const response = await fetchImpl(url, {
+    signal,
+    redirect: 'error',
+    headers: {
+      'Accept': 'text/plain, application/octet-stream;q=0.9',
+      'User-Agent': `TempleTunnel/${APP_VERSION}`,
+      ...deviceHeaders
+    }
+  });
+  const deviceLimitReached = /^true$/i.test(response.headers.get('x-hwid-max-devices-reached') || '');
+  const deviceRequired = /^true$/i.test(response.headers.get('x-hwid-not-supported') || '');
+  if (deviceLimitReached || deviceRequired) {
+    await response.body?.cancel?.();
+    if (deviceLimitReached) {
+      throw new Error('Достигнут лимит устройств подписки. Освободите место в кабинете провайдера.');
+    }
+    if (deviceHeaders) throw new Error('Провайдер не принял идентификатор устройства Temple Tunnel.');
+    throw Object.assign(new Error('Подписка требует регистрации устройства по HWID.'), { code: DEVICE_REQUIRED });
   }
+  if (!response.ok) throw new Error(`Сервер подписки ответил HTTP ${response.status}.`);
+  const declaredLength = Number(response.headers.get('content-length') || 0);
+  if (declaredLength > MAX_SUBSCRIPTION_BYTES) throw new Error('Ответ подписки слишком большой.');
+  let body;
+  if (response.body) {
+    const chunks = [];
+    let size = 0;
+    for await (const chunk of response.body) {
+      size += chunk.length;
+      if (size > MAX_SUBSCRIPTION_BYTES) throw new Error('Ответ подписки слишком большой.');
+      chunks.push(Buffer.from(chunk));
+    }
+    body = Buffer.concat(chunks).toString('utf8');
+  } else {
+    body = await response.text();
+  }
+  if (Buffer.byteLength(body, 'utf8') > MAX_SUBSCRIPTION_BYTES) throw new Error('Ответ подписки слишком большой.');
+  const servers = parseSubscription(body);
+  Object.defineProperty(servers, 'metadata', { value: parseSubscriptionMetadata(response.headers) });
+  return servers;
+}
+
+async function downloadSubscription(subscriptionUrl, fetchImpl = require('./bootstrap-dns').fetchWithProtection,
+  deviceHeaders = subscriptionDeviceHeaders) {
+  const source = normalizeSubscriptionSource(subscriptionUrl);
   let url;
-  if (!/^https?:\/\//i.test(String(subscriptionUrl).trim())) return parseSubscription(subscriptionUrl);
+  if (!/^https?:\/\//i.test(source)) return parseSubscription(source);
   try {
-    url = new URL(subscriptionUrl);
+    url = new URL(source);
   } catch {
     throw new Error('Введите корректную HTTPS-ссылку подписки или VLESS-ключ.');
   }
-  if (['vless:', 'hysteria2:', 'hy2:'].includes(url.protocol)) return parseSubscription(subscriptionUrl);
   if (url.protocol !== 'https:') throw new Error('Для защиты ключа разрешены только HTTPS-ссылки.');
+  if (url.username || url.password) throw new Error('Ссылка не должна содержать имя пользователя или пароль URL.');
 
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 15000);
   try {
-    const response = await fetchImpl(url, {
-      signal: controller.signal,
-      redirect: 'error',
-      headers: {
-        'Accept': 'text/plain, application/octet-stream;q=0.9',
-        'User-Agent': `TempleTunnel/${APP_VERSION}`
-      }
-    });
-    if (!response.ok) throw new Error(`Сервер подписки ответил HTTP ${response.status}.`);
-    const declaredLength = Number(response.headers.get('content-length') || 0);
-    if (declaredLength > MAX_SUBSCRIPTION_BYTES) throw new Error('Ответ подписки слишком большой.');
-    let body;
-    if (response.body) {
-      const chunks = []; let size = 0;
-      for await (const chunk of response.body) {
-        size += chunk.length;
-        if (size > MAX_SUBSCRIPTION_BYTES) { controller.abort(); throw new Error('Ответ подписки слишком большой.'); }
-        chunks.push(Buffer.from(chunk));
-      }
-      body = Buffer.concat(chunks).toString('utf8');
-    } else body = await response.text();
-    if (Buffer.byteLength(body, 'utf8') > MAX_SUBSCRIPTION_BYTES) throw new Error('Ответ подписки слишком большой.');
-    const servers = parseSubscription(body);
-    Object.defineProperty(servers, 'metadata', { value: parseSubscriptionMetadata(response.headers) });
-    return servers;
+    try {
+      return await readSubscriptionResponse(url, fetchImpl, controller.signal);
+    } catch (error) {
+      if (error.code !== DEVICE_REQUIRED) throw error;
+    }
+    const headers = await deviceHeaders(url.origin);
+    return await readSubscriptionResponse(url, fetchImpl, controller.signal, headers);
   } catch (error) {
     if (error.name === 'AbortError') throw new Error('Сервер подписки не ответил за 15 секунд.');
     throw error;
@@ -245,8 +298,10 @@ async function downloadSubscription(subscriptionUrl, fetchImpl = require('./boot
 module.exports = {
   parseSubscriptionMetadata,
   decodeSubscriptionBody,
+  normalizeSubscriptionSource,
   downloadSubscription,
   isSupportedTransport,
+  isVlessPlaceholder,
   parseSubscription,
   parseVlessUri,
   parseHysteria2Uri

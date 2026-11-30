@@ -8,7 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { buildConfig } = require('./singbox');
 const { reserveLoopbackPort } = require('./loopback-port');
 const { buildXrayConfig } = require('./xray');
-const { checkTunnelConnectivity } = require('./latency');
+const { checkTunnelConnectivity, probeStaggerMs } = require('./latency');
 const { connectionError, classifyConnectionError } = require('./connection-errors');
 
 function assertActive(signal) {
@@ -49,7 +49,7 @@ function portReady(port, signal) {
 }
 
 async function probeServerOnce(server, executable, xrayExecutable, { signal, timeoutMs = 8000, onStage = () => {},
-  spawnProcess = spawn } = {}) {
+  spawnProcess = spawn, withProxy, upstreamInterface } = {}) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
@@ -110,21 +110,25 @@ async function probeServerOnce(server, executable, xrayExecutable, { signal, tim
     if (server.transport === 'xhttp' || server.connectionEngine === 'xray') {
       bridgePort = await reserveLoopbackPort({ udp: true });
       const bridgeFile = path.join(directory, 'xray.json');
-      await fs.writeFile(bridgeFile, JSON.stringify(buildXrayConfig({ server: resolved, socksPort: bridgePort })), { mode: 0o600 });
+      await fs.writeFile(bridgeFile, JSON.stringify(buildXrayConfig({ server: resolved, socksPort: bridgePort, upstreamInterface })), { mode: 0o600 });
       bridge = start(xrayExecutable, ['run', '-c', bridgeFile]);
     }
-    const config = buildConfig({ server: resolved, applications: [], mode: 'full', healthPort: port, bridgePort });
+    const config = buildConfig({ server: resolved, applications: [], mode: 'full', healthPort: port, bridgePort, upstreamInterface });
     config.inbounds = config.inbounds.filter(item => item.tag === 'health-in');
     const file = path.join(directory, 'config.json');
     await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
     const child = start(executable, ['run', '-c', file]);
     await Promise.all([waitReady(child, port), ...(bridge ? [waitReady(bridge, bridgePort)] : [])]);
     stage('proxy-ready');
-    const result = await checkTunnelConnectivity(port, Math.min(5000, timeoutMs), undefined, controller.signal);
+    const staggerMs = probeStaggerMs(server);
+    const probeBudgetMs = staggerMs ? timeoutMs - (Date.now() - startedAt) : timeoutMs;
+    const result = await checkTunnelConnectivity(port, Math.min(5000, probeBudgetMs), undefined, controller.signal, { staggerMs });
     if (coreError) throw coreError;
     if (result.status === 'cancelled') assertActive(controller.signal);
     stage('tls-check');
-    return { ...result, reason: result.status === 'ok' ? undefined : 'network', resolvedServer: resolved };
+    const measurement = result.status === 'ok' && withProxy
+      ? await withProxy(port, controller.signal) : undefined;
+    return { ...result, measurement, reason: result.status === 'ok' ? undefined : 'network', resolvedServer: resolved };
   } catch (error) {
     const reason = signal?.aborted ? 'cancelled' : coreError?.code === 'REALITY_FAILED' ? 'reality' : coreError ? classifyConnectionError(coreError)
       : timedOut ? 'network' : classifyConnectionError(error);

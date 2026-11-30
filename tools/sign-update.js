@@ -2,7 +2,7 @@
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const crypto = require('node:crypto');
-const { hash } = require('../src/signed-updates');
+const { hash, validateReleaseExpiry } = require('../src/signed-updates');
 async function main() {
   const keyRoot = path.join(process.env.LOCALAPPDATA,'TempleTunnelRelease');
   const keyFile = path.join(keyRoot,'signing.pem');
@@ -15,11 +15,16 @@ async function main() {
     console.log('Release public key installed. Private key remains in the local release-key directory.'); return;
   }
   const [directory,kind,version,minApp,maxApp,singVersion,xrayVersion] = args;
-  if (!directory || !['app','cores'].includes(kind)) throw new Error('Usage: node tools/sign-update.js DIRECTORY app|cores VERSION MIN_APP [MAX_APP SING_VERSION XRAY_VERSION]');
+  if (!directory || !['app','cores'].includes(kind)) throw new Error(
+    'Usage: node tools/sign-update.js DIRECTORY app VERSION MIN_APP [EXPIRES_AT_UTC]\n' +
+    '       node tools/sign-update.js DIRECTORY cores VERSION MIN_APP MAX_APP SING_VERSION XRAY_VERSION');
+  const expiresAt = kind === 'app' ? maxApp : undefined;
+  if (expiresAt !== undefined) validateReleaseExpiry(expiresAt);
   const names = kind === 'app' ? ['setup.exe'] : ['sing-box.exe','xray.exe'];
   const files = [];
   for (let i=0;i<names.length;i++) files.push({name:names[i],...await hash(path.join(directory,names[i])),...(kind === 'cores' ? {version:[singVersion,xrayVersion][i]} : {})});
-  const manifest = {schema:1,product:'temple-tunnel',kind,version,minApp,...(kind === 'cores' ? {maxApp} : {}),files};
+  const manifest = {schema:1,product:'temple-tunnel',kind,version,minApp,...(kind === 'cores' ? {maxApp} : {}),
+    ...(expiresAt ? {expiresAt} : {}),files};
   const payload = Buffer.from(JSON.stringify(manifest));
   const signature = crypto.sign(null,payload,await fs.readFile(keyFile)).toString('base64');
   await fs.writeFile(path.join(directory,'update.json'),JSON.stringify({payload:payload.toString('base64'),signature},null,2));

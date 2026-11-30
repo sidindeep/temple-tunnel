@@ -1,5 +1,5 @@
 const fs = require('node:fs/promises');
-const { parseSubscription } = require('./subscription');
+const { normalizeSubscriptionSource, parseSubscription } = require('./subscription');
 const MAX_FILE = 8 * 1024 * 1024;
 function imageDimensions(data) {
   if (data.length >= 24 && data.subarray(0,8).equals(Buffer.from([137,80,78,71,13,10,26,10])) && data.toString('ascii',12,16) === 'IHDR')
@@ -23,8 +23,7 @@ function imageDimensions(data) {
   throw new Error('Выберите корректное изображение PNG или JPEG.');
 }
 function validateSource(source) {
-  const text = String(source || '').replace(/^\uFEFF/, '').trim();
-  if (Buffer.byteLength(text) > 256 * 1024) throw new Error('Содержимое импорта превышает 256 КиБ.');
+  const text = normalizeSubscriptionSource(source);
   if (/^https:\/\/\S+$/i.test(text)) {
     const url = new URL(text);
     if (url.username || url.password) throw new Error('Ссылка не должна содержать имя пользователя или пароль URL.');

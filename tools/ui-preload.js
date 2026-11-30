@@ -1,4 +1,5 @@
 const { contextBridge } = require('electron');
+let speedProgress;
 
 const selectedApplications = [
   { name: 'Telegram', processName: 'Telegram.exe', path: '', custom: false },
@@ -42,6 +43,45 @@ let mockState = {
 
 contextBridge.exposeInMainWorld('temple', {
   getState: async () => mockState,
+  getActiveConnections: async () => ({
+    status: 'ready', total: 3, rows: [
+      { application: 'Browser.exe', destination: 'vpn.example', port: 443, protocol: 'tcp', route: 'vpn', rule: 'application' },
+      { application: 'Mail.exe', destination: 'direct.example', port: 443, protocol: 'udp', route: 'direct', rule: 'site' },
+      { application: '', destination: '2001:db8::1', port: 443, protocol: 'tcp', route: 'unknown', rule: 'unknown' }
+    ]
+  }),
+  previewRoute: async request => request.address
+    ? { status: 'ready', route: 'direct', rule: 'site', ruleNumber: 8, missing: [] }
+    : { status: 'conditional', route: 'direct', rule: 'site', ruleNumber: 8, missing: ['address'] },
+  getJournalActivity: async (filter = 'all') => {
+    const end = Date.now(), start = end - 900_000;
+    const showFailures = filter === 'all' || filter === 'reset';
+    const buckets = Array.from({ length: 15 }, (_, index) => ({
+      from: start + index * 60_000,
+      failures: showFailures && index === 11 ? 3 : 0,
+      vpnEvents: index === 11 ? 1 : 0
+    }));
+    return {
+      start, end, total: showFailures ? 3 : 0, buckets, partial: false, filter,
+      types: [
+        { id: 'all', label: 'Все типы', count: 3 }, { id: 'reset', label: 'Сбросы', count: 3 },
+        { id: 'refused', label: 'Отказы', count: 0 }, { id: 'timeout', label: 'Тайм-ауты', count: 0 }
+      ],
+      outages: [{
+        start: buckets[11].from + 12_000, end: buckets[11].from + 42_000,
+        visibleFrom: buckets[11].from + 12_000, visibleTo: buckets[11].from + 42_000,
+        duration: '30 с', label: 'VPN восстановился'
+      }],
+      outageInWindow: '30 с',
+      rows: showFailures ? [
+        { application: 'Browser.exe', direct: 1, vpn: 1, unknown: 0, total: 2 },
+        { application: '', direct: 0, vpn: 0, unknown: 1, total: 1 }
+      ] : [],
+      events: [{ at: buckets[11].from + 12_000, label: 'Проверка HTTPS не прошла' }],
+      blocks: [{ at: buckets[12].from, application: 'Browser.exe', protocol: 'tcp', label: 'Правило маршрутизации' }]
+    };
+  },
+  exportJournalActivity: async (filter) => filter === 'refused',
   setSubscription: async (subscription) => {
     const id = `subscription-${mockState.subscriptions.length + 1}`;
     mockState.subscriptions = mockState.subscriptions
@@ -78,11 +118,22 @@ contextBridge.exposeInMainWorld('temple', {
     return mockState;
   },
   refreshSubscription: async () => mockState,
+  checkUpdate: async () => 'Новых версий нет.',
+  onUpdateStatus: () => {},
   importSubscriptionFile: async image => ({source:image?'https://example.com/qr':'vless://one\nvless://two',report:'Распознано: 2.'}),
+  pasteSubscription: async () => ({ source: 'https://example.com/subscription', report: 'HTTPS-подписка.' }),
+  getSessionTelemetry: async () => ({ elapsedSeconds: 42, downloadRate: 53100, uploadRate: 5800,
+    downloadTotal: 1180000, uploadTotal: 32000, exit: { ip: '192.0.2.1', country: 'DE' } }),
   diagnoseNetwork: async () => 'Выход VPN: доступен. DNS через VPN: работает.',
+  runLeakTest: async () => 'IPv4 · адреса совпали.\nIPv6 · от Windows нет ответа.\nDNS · адреса совпали.',
   installUpdate: async () => 'Подпись проверена.',
   rollbackUpdate: async () => 'Предыдущая версия восстановлена.',
   pingServers: async () => mockState,
+  setServerFavorite: async (subscriptionId, serverId, favorite) => {
+    if (mockState.activeSubscriptionId !== subscriptionId) throw new Error('Подписка сменилась.');
+    mockState.servers = mockState.servers.map(server => server.id === serverId ? { ...server, favorite } : server);
+    return mockState;
+  },
   cancelRecovery: async () => {
     mockState = { ...mockState, status: 'disconnected', warning: 'Автоматическое переподключение остановлено пользователем.', recovering: false };
     return mockState;
@@ -107,5 +158,27 @@ contextBridge.exposeInMainWorld('temple', {
   },
   openLogs: async () => '',
   exportLogs: async () => '',
-  onStateChanged: () => {}
+  onStateChanged: () => {},
+  onSpeedProgress: callback => { speedProgress = callback; },
+  startSpeedTest: async (_mode, ids) => {
+    if (JSON.stringify(ids) !== JSON.stringify(['one', 'two'])) throw new Error('Unexpected speed selection');
+    const results = [];
+    for (const id of ids) {
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const result = { phase: 'result', subscriptionId: mockState.activeSubscriptionId,
+      serverId: id, serverName: mockState.servers.find(server => server.id === id).name,
+      status: 'complete', downloadMbps: 100, uploadMbps: 50,
+      idle: { count: 10, minMs: 48, maxMs: 55, medianMs: 50 },
+      phases: { download: { stability: 'isolated-dip', warmupMs: 3000,
+        speedAnalysis: { typical: {count:10,median:100,min:90,max:120}, worstSampleMbps:2,
+          worstDip: {minMbps:2,durationMs:1000,dropPercent:98,atEnd:true} },
+        speedRange: { count: 10, min: 2, max: 300, spread: 298 },
+        response: { count: 25, minMs: 52, maxMs: 147, medianMs: 60 } },
+      upload: { stability: 'growing', streams: 3, measuredMs:10000, sampleKind:'confirmed-two-seconds', warmupMs: 3000,
+        speedRange: { count: 9, min: 40, max: 80, spread: 40 }, response: { count: 21, minMs: 50, maxMs: 100, medianMs: 65 } } } };
+    speedProgress?.(result); results.push(result);
+    }
+    return { status: 'complete', results };
+  },
+  cancelSpeedTest: async () => {}
 });

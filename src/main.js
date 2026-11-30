@@ -1,35 +1,53 @@
-const { app, BrowserWindow, dialog, ipcMain, safeStorage, shell, Notification, powerMonitor, nativeImage, net: electronNet } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Notification, powerMonitor, nativeImage, net: electronNet } = require('electron');
 // This UI does not need GPU rendering. Avoid exercising unstable display drivers.
 // Must run before Electron becomes ready or creates any windows.
 app.disableHardwareAcceleration();
 const fs = require('node:fs');
+const { measureSpeed } = require('./librespeed');
+const { checkGoogleRegion, SEARCH_TIMEOUT_MS, CONSENT_TIMEOUT_MS } = require('./google-region');
+const { setTimeout: delay } = require('node:timers/promises');
+const { selectSpeedCandidates } = require('./speed-selection');
+let speedTestController;
+let speedRetryAt = 0;
+let googleRegionController;
+let googleRegionRetryAt = 0;
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
 const { spawn } = require('node:child_process');
-const { downloadSubscription, isSupportedTransport } = require('./subscription');
+const { performance } = require('node:perf_hooks');
+const { downloadSubscription, isSupportedTransport, isVlessPlaceholder } = require('./subscription');
 const { buildConfig } = require('./singbox');
 const { detectWindowsIPv6 } = require('./windows-ipv6');
 const { detectWindowsDirectDns } = require('./windows-dns');
 const { reserveLoopbackPort } = require('./loopback-port');
 const { buildXrayConfig, buildXrayGroup } = require('./xray');
-const { measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness } = require('./latency');
+const { measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness, probeStaggerMs } = require('./latency');
 const { resolveServer, probeServer } = require('./server-probe');
 const { recordResult, rankCandidates, selectWorkingServer, hedgeDelay, HISTORY_TTL } = require('./connection-selection');
 const { connectionError, classifyConnectionError, connectionErrorMessages } = require('./connection-errors');
 const { createConnectionNotices } = require('./connection-notices');
-const { createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader } = require('./file-log');
-const { poolKey, preparePool, selectOutbound } = require('./tunnel-pool');
+const {
+  createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader,
+  readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS
+} = require('./file-log');
+const { createJournalActivity, formatJournalActivity } = require('./journal-activity');
+const journalActivity = createJournalActivity();
+const { poolKey, preparePool, selectOutbound, closeOldOutboundConnections } = require('./tunnel-pool');
+const { configureClashApi, createSessionTelemetry, readActiveConnections } = require('./session-telemetry');
+const { previewRoute, RoutePreviewInputError } = require('./route-preview');
+const { runLeakTest } = require('./leak-test');
 const { normalizeRouting, normalizeDns } = require('./routing-settings');
 const { nextReserve, preferPrepared, INTERVAL_MS } = require('./reserve-monitor');
 const { retryDelay } = require('./retry-policy');
 const { organizeSubscriptions } = require('./subscription-organization');
-const { normalizeKillSwitch, normalizeIpv6, normalizeDnsPolicy } = require('./security-settings');
+const { defaultDnsPolicy, normalizeKillSwitch, normalizeIpv6, normalizeDnsPolicy } = require('./security-settings');
 const { createGuard, guardArguments } = require('./network-guard');
-const { readImport } = require('./import-source');
-const { createUpdates } = require('./signed-updates');
+const { readImport, validateSource } = require('./import-source');
+const { createUpdates, validateReleaseExpiry } = require('./signed-updates');
+const releaseChannel = require('./release-channel.json');
 const { createSettingsStore } = require('./settings-store');
 const { resolveRunningProcessPath, upgradeRunningApplicationPaths } = require('./process-path');
 const { execFile } = require('node:child_process');
@@ -59,18 +77,29 @@ async function checkCoreUpdate(generation) {
   } catch { throw new Error('Новые ядра не прошли проверку текущей конфигурации. Сохранена прежняя версия.'); }
   finally { await removeRuntimeConfig(file); }
 }
-async function launchSignedInstaller(generation) {
+async function confirmApplicationUpdate(version, detail, action = 'Установить') {
+  const confirmation = await dialog.showMessageBox(mainWindow, {
+    type: 'info', message: `Установить Temple Tunnel ${version}?`, detail,
+    buttons: [action,'Отмена'], defaultId: 1, cancelId: 1
+  });
+  return confirmation.response === 0;
+}
+
+async function launchSignedInstaller(generation, confirmedOnlineVersion) {
   const fresh = await signedUpdates.readGeneration(generation.id);
+  if (confirmedOnlineVersion && fresh.manifest.version !== confirmedOnlineVersion)
+    throw new Error('Версия обновления изменилась. Проверьте обновления снова.');
   if (fresh.manifest.version === require('../package.json').version) {
     await signedUpdates.activate(fresh);
     return 'Установщик текущей версии сохранён для будущего отката.';
   }
-  const confirmation = await dialog.showMessageBox(mainWindow,{type:'info',message:`Установить Temple Tunnel ${fresh.manifest.version}?`,
-    detail:'Подпись и файлы проверены. Приложение закроется, откроется установщик.',buttons:['Установить','Отмена'],defaultId:1,cancelId:1});
-  if (confirmation.response !== 0) return 'Отменено.';
+  if (confirmedOnlineVersion) validateReleaseExpiry(fresh.manifest.expiresAt);
+  else if (!await confirmApplicationUpdate(fresh.manifest.version,
+    'Подпись и файлы проверены. Приложение закроется, откроется установщик.')) return 'Отменено.';
   await manualDisconnect();
   // NSIS is an interactive installer; it waits for the old app to exit.
-  await signedUpdates.readGeneration(generation.id);
+  const verified = await signedUpdates.readGeneration(generation.id);
+  if (confirmedOnlineVersion) validateReleaseExpiry(verified.manifest.expiresAt);
   const child = spawn(path.join(fresh.directory,'setup.exe'),[],{detached:true,stdio:'ignore',windowsHide:false});
   await new Promise((resolve,reject) => {child.once('spawn',resolve);child.once('error',reject);});
   child.unref(); await signedUpdates.activate(fresh); app.quit();
@@ -81,13 +110,14 @@ let activeTunName = '-';
 let manualDisconnectId = 0;
 function manualStopSince(disconnectId) { return manualDisconnectId !== disconnectId; }
 function guardCores() { return [process.execPath, corePath(), xrayPath()]; }
-async function armGuard(tun = '-') {
+async function armGuard(tun = '-', reuseExisting = false) {
   if (state.killSwitch === 'off') return;
   if (!networkGuard) throw new Error('Системная защита недоступна.');
-  await networkGuard.apply(state, guardCores(), tun);
+  return networkGuard.apply(state, guardCores(), tun, { reuseExisting });
 }
 async function manualDisconnect() {
   manualDisconnectId += 1;
+  journalActivity.finishOutage('disconnected');
   await stopTunnel({ immediate: true });
   activeTunName = '-';
   if (state.killSwitch === 'session') await networkGuard?.clear();
@@ -139,6 +169,7 @@ let logPushTimer;
 let saveQueue = Promise.resolve();
 let tunnelOperationId = 0;
 let connectionController;
+let serverSwitchProbe;
 let selectionInFlight;
 let latencyController;
 let connectionMemory = {};
@@ -189,7 +220,7 @@ let state = {
   dnsPreset: 'legacy',
   killSwitch: 'off',
   ipv6Policy: 'block',
-  dnsPolicy: 'routing',
+  dnsPolicy: defaultDnsPolicy,
   status: 'disconnected',
   error: '',
   warning: '',
@@ -221,6 +252,7 @@ function decrypt(payload, fallback) {
 let settingsStore;
 let settingsReadOnly = false;
 let settingsBackupAvailable = false;
+let favoriteSaveQueue = Promise.resolve();
 function validateStoredSettings(contents) {
   const stored = JSON.parse(contents);
   if (!stored || Array.isArray(stored) || typeof stored !== 'object') throw new Error('Некорректный формат настроек.');
@@ -246,7 +278,7 @@ async function loadState() {
     state.dnsPreset = normalizeDns(stored.dnsPreset || 'legacy');
     state.killSwitch = normalizeKillSwitch(stored.killSwitch || 'off');
     state.ipv6Policy = normalizeIpv6(stored.ipv6Policy || 'block');
-    state.dnsPolicy = normalizeDnsPolicy(stored.dnsPolicy || 'routing');
+    state.dnsPolicy = normalizeDnsPolicy(stored.dnsPolicy);
     if (!['auto', 'manual'].includes(state.connectionStrategy)) state.connectionStrategy = 'auto';
     connectionMemory = decrypt(stored.connectionMemoryEncrypted, {}) || {};
     subscriptionCache = undefined;
@@ -346,6 +378,11 @@ function subscriptions() {
   if (subscriptionCache) return subscriptionCache;
   const stored = decrypt(state.subscriptionsEncrypted, []);
   if (!Array.isArray(stored)) throw new Error('Список подписок повреждён.');
+  for (const subscription of stored) {
+    if (Array.isArray(subscription?.servers)) {
+      subscription.servers = subscription.servers.filter(server => !isVlessPlaceholder(server?.uuid));
+    }
+  }
   subscriptionCache = stored;
   return subscriptionCache;
 }
@@ -358,7 +395,7 @@ function activeSubscription() {
 function servers() {
   const active = activeSubscription();
   if (active) return Array.isArray(active.servers) ? active.servers : [];
-  return decrypt(state.serversEncrypted, []);
+  return decrypt(state.serversEncrypted, []).filter(server => !isVlessPlaceholder(server?.uuid));
 }
 
 function subscriptionUrl() {
@@ -455,10 +492,38 @@ function storeSubscriptions(saved) {
   state.subscriptionsEncrypted = encrypt(saved);
 }
 
+async function setServerFavorite(subscriptionId, serverId, favorite) {
+  const active = activeSubscription();
+  if (!active || active.id !== subscriptionId || !servers().some(server => server.id === serverId)) {
+    throw new Error('Сервер не найден в активной подписке.');
+  }
+  if (typeof favorite !== 'boolean') throw new Error('Некорректное значение избранного.');
+  if (settingsReadOnly) throw new Error('Восстановите настройки, чтобы изменить избранное.');
+  const previous = active.favoriteServerIds;
+  const favorites = new Set(Array.isArray(previous) ? previous : []);
+  if (favorites.has(serverId) === favorite) return publicState();
+  if (favorite) favorites.add(serverId); else favorites.delete(serverId);
+  active.favoriteServerIds = [...favorites];
+  try {
+    storeSubscriptions(subscriptions());
+    await saveState();
+  } catch (error) {
+    if (subscriptions().includes(active)) {
+      active.favoriteServerIds = previous;
+      storeSubscriptions(subscriptions());
+      pushState();
+    }
+    throw error;
+  }
+  pushState();
+  return publicState();
+}
+
 function publicState() {
   const activeApplications = state.mode === 'bypass' ? state.bypassApplications : state.selectedApplications;
   const savedSubscriptions = subscriptions();
   const active = savedSubscriptions.find((item) => item.id === state.activeSubscriptionId) || savedSubscriptions[0];
+  const favorites = new Set(Array.isArray(active?.favoriteServerIds) ? active.favoriteServerIds : []);
   return {
     version: app.getVersion(),
     subscriptionConfigured: savedSubscriptions.length > 0 || Boolean(state.subscriptionEncrypted),
@@ -477,6 +542,7 @@ function publicState() {
       const latency = serverLatencies.get(id) || { status: 'pending', ms: null, kind: 'endpoint' };
       return {
         id, name, host, port, transport, security,
+        favorite: favorites.has(id),
         supported: isSupportedTransport(transport),
         latencyStatus: latency.status,
         latencyMs: latency.ms,
@@ -547,7 +613,7 @@ async function refreshServerLatencies() {
       if (!tunnelServerId && state.status !== 'disconnected' && state.status !== 'error') break;
       const result = !tunnelServerId && server.protocol === 'hysteria2'
         ? {status:'unmeasured',ms:null,kind:'tunnel'}
-        : tunnelServerId ? await checkTunnelConnectivity(tunnelPort, 7000)
+        : tunnelServerId ? await checkTunnelConnectivity(tunnelPort, 7000, undefined, undefined, { staggerMs: probeStaggerMs(server) })
         : await probeServer(server, corePath(), xrayPath(), { signal: controller.signal });
       result.checkedAt = Date.now();
       if (measuredSubscriptionId !== state.activeSubscriptionId || measuredOperationId !== tunnelOperationId) return publicState();
@@ -602,8 +668,11 @@ async function checkPreparedReserve() {
   if (!id) { scheduleReserveCheck(INTERVAL_MS); return; }
   const controller = new AbortController(); reserveController = controller;
   const operationId = tunnelOperationId;
+  const reserveServer = servers().find(item => item.id === id);
   const pending = (async () => {
-    const result = await checkTunnelConnectivity(pool.probePorts.get(id), 3000, undefined, controller.signal);
+    const result = await checkTunnelConnectivity(pool.probePorts.get(id), 3000, undefined, controller.signal, {
+      staggerMs: probeStaggerMs(reserveServer)
+    });
     if (controller.signal.aborted || operationId !== tunnelOperationId || activePool !== pool
       || state.status !== 'connected' || networkSuspended || electronNet?.isOnline() === false || confirmingConnection) return;
     const checkedAt = Date.now();
@@ -622,18 +691,30 @@ async function checkPreparedReserve() {
   }
 }
 
+function journalProfileLabel(id, transport) {
+  const label = crypto.createHash('sha256').update(id).digest('hex').slice(0, 12);
+  return transport ? `${label}, транспорт ${transport}` : label;
+}
+
+function readinessFailureLabel(result) {
+  return `${result.kind === 'dns' ? 'DNS' : 'HTTPS'}, ${result.status === 'timeout' ? 'тайм-аут' : 'ошибка'}`;
+}
+
 async function checkActiveTunnelHealth() {
   if (networkSuspended || networkReconnect || electronNet?.isOnline() === false) return;
   if (healthCheckInFlight || (state.status !== 'connected' && !awaitingServerRecovery) || !activeHealthPort) return;
   const checkedPort = activeHealthPort;
   const checkedServerId = state.selectedServerId;
+  const checkedServer = servers().find(item => item.id === checkedServerId);
+  const connectivityOptions = { staggerMs: probeStaggerMs(checkedServer) };
+  const profile = checkedServerId ? ` Профиль ${journalProfileLabel(checkedServerId, checkedServer?.transport)}.` : '';
   const checkedOperation = tunnelOperationId;
   const stillCurrent = () => (state.status === 'connected' || awaitingServerRecovery) && activeHealthPort === checkedPort
     && state.selectedServerId === checkedServerId && tunnelOperationId === checkedOperation;
   const checkingMessage = 'Проверяем соединение… Текущий сервер сохраняется до подтверждения сбоя.';
   healthCheckInFlight = true;
   try {
-    let result = await checkTunnelReadiness(checkedPort);
+    let result = await checkTunnelReadiness(checkedPort, undefined, undefined, connectivityOptions);
     if (!stillCurrent()) return;
     if (awaitingServerRecovery) {
       // Probe the existing outbound: restarting the TUN would also kill direct sessions.
@@ -643,13 +724,14 @@ async function checkActiveTunnelHealth() {
         state.error = '';
         state.warning = '';
         if (activePool) activePool.activeConfirmedAt = Date.now();
-        log('Соединение с выбранным сервером восстановлено без перезапуска туннеля.');
+        log(`Соединение с выбранным сервером восстановлено без перезапуска туннеля.${profile}`, 'recovered');
         connectionNotices.connected(servers().find(item => item.id === checkedServerId)?.name || 'VPN');
       }
       return;
     }
     if (result.status === 'ok') { if (activePool) activePool.activeConfirmedAt = Date.now(); return; }
-    log(`Контрольная проверка VPN не прошла (${result.kind === 'dns' ? 'DNS' : 'HTTPS'}, ${result.status === 'timeout' ? 'тайм-аут' : 'ошибка'}); подтверждаем сбой.`);
+    log(`Контрольная проверка VPN не прошла (${readinessFailureLabel(result)}); подтверждаем сбой.${profile}`,
+      result.kind === 'dns' ? 'dns-failed' : 'https-failed');
     const confirmationDeadline = Date.now() + 10000;
     confirmingConnection = true;
     state.warning = checkingMessage;
@@ -657,15 +739,16 @@ async function checkActiveTunnelHealth() {
     while (stillCurrent()) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       if (!stillCurrent()) return;
-      result = await checkTunnelReadiness(checkedPort);
+      result = await checkTunnelReadiness(checkedPort, undefined, undefined, connectivityOptions);
       if (!stillCurrent()) return;
       if (result.status === 'ok') {
         if (activePool) activePool.activeConfirmedAt = Date.now();
         state.warning = '';
-        log('Кратковременный сбой прошёл: текущий сервер сохранён.');
+        log('Кратковременный сбой прошёл: текущий сервер сохранён.', 'probe-recovered');
         return;
       }
       if (Date.now() >= confirmationDeadline) {
+        log(`Недоступность VPN подтверждена повторными проверками (${readinessFailureLabel(result)}).${profile}`, 'outage-confirmed');
         scheduleFailover(`контрольная проверка ${result.kind === 'dns' ? 'DNS' : 'HTTPS'}: ${result.status === 'timeout' ? 'тайм-аут' : 'ошибка'} в течение 10 секунд`);
         return;
       }
@@ -691,13 +774,39 @@ function scheduleLogPush() {
   logPushTimer.unref?.();
 }
 
-function log(message) {
+function log(message, vpnEvent) {
   const clean = sanitizeLog(message);
   if (!clean) return;
+  if (vpnEvent) journalActivity.recordVpn(vpnEvent);
   fileLog?.write(clean);
   state.logs.push(`${new Date().toLocaleTimeString('ru-RU')}  ${clean}`);
   if (state.logs.length > 300) state.logs.splice(0, state.logs.length - 300);
   scheduleLogPush();
+}
+
+let serverSwitchSequence = 0;
+function beginServerSwitch(trigger) {
+  const startedAt = performance.now();
+  const id = ++serverSwitchSequence;
+  return (stage, detail = '') => {
+    const elapsed = Math.round(performance.now() - startedAt);
+    log(`[Смена сервера ${id}, ${trigger}, +${elapsed} мс] ${stage}${detail ? ` | ${detail}` : ''}`);
+  };
+}
+
+function switchNetworkState() {
+  const wfp = networkGuard?.known ? (networkGuard.active ? 'активен' : 'выключен') : 'неизвестен';
+  return `TUN=${coreProcess ? activeTunName : '-'}, Kill Switch=${state.killSwitch}, WFP=${wfp}`;
+}
+
+async function saveJournalText({ title, defaultPath, readText }) {
+  const { canceled, filePath } = await dialog.showSaveDialog(mainWindow, {
+    title, defaultPath, filters: [{ name: 'Текстовый журнал', extensions: ['txt'] }]
+  });
+  if (canceled || !filePath) return false;
+  await fsp.writeFile(filePath, await readText(), { encoding: 'utf8', mode: 0o600 });
+  shell.showItemInFolder(filePath);
+  return true;
 }
 
 function readDiagnosticCoreLog(child, coreName, chunk, streamName) {
@@ -706,6 +815,14 @@ function readDiagnosticCoreLog(child, coreName, chunk, streamName) {
     child.startupLineCounts ||= { stdout: 0, stderr: 0 };
     child.startupLineCounts[streamName] = Math.min(9999, child.startupLineCounts[streamName] + 1);
   }
+  const connection = child.singBoxConnections && readSingBoxConnection(child.singBoxConnections, message);
+  if (connection === null) return;
+  if (connection?.block) {
+    journalActivity.recordBlock(connection.block);
+    const application = connection.block.application || 'не определено';
+    log(`[sing-box] Соединение заблокировано правилом маршрутизации. Приложение: ${application}.`);
+    return;
+  }
   if (/authentication failed|invalid user|invalid password/i.test(message)) child.authErrorCount = (child.authErrorCount || 0) + 1;
   // Inspect each line independently: a chunk can contain unrelated startup and network messages.
   if (message.split(/\r?\n/).some(isLocalCoreFailure)) {
@@ -713,15 +830,22 @@ function readDiagnosticCoreLog(child, coreName, chunk, streamName) {
     child.localFailureMessage = coreDiagnostic(message);
   }
   const diagnostic = coreDiagnostic(message);
+  const failureType = connection?.traffic && CONNECTION_FAILURES.get(diagnostic);
+  if (failureType) journalActivity.recordFailure(connection.traffic, failureType);
   if (diagnostic.startsWith('Ошибка конфигурации DNS:')) child.configFailureMessage = diagnostic;
   if (!diagnostic) return;
   child.startupLastDiagnostic = diagnostic;
-  if (child.lastDiagnostic === diagnostic && Date.now() - child.lastDiagnosticAt < 1000) return;
-  child.lastDiagnostic = diagnostic;
+  const isReset = child.singBoxConnections && diagnostic === CONNECTION_RESET_DIAGNOSTIC;
+  const entry = isReset
+    ? `${diagnostic} Приложение: ${connection?.application || 'не определено'}. Маршрут: ${CONNECTION_ROUTE_LABELS[connection?.route] || 'не определён'}.`
+    : diagnostic;
+  const repeatKey = isReset && connection?.id ? `${connection.id} ${entry}` : entry;
+  if (child.lastDiagnostic === repeatKey && Date.now() - child.lastDiagnosticAt < 1000) return;
+  child.lastDiagnostic = repeatKey;
   child.lastDiagnosticAt = Date.now();
-  const severity = /\bfatal\b/i.test(message) ? 'FATAL' : /\berror\b/i.test(message) ? 'ERROR'
-    : /\bwarn(?:ing)?\b/i.test(message) ? 'WARN' : 'INFO';
-  log(`[${coreName}, ${['stdout', 'stderr'].includes(streamName) ? streamName : 'output'}, ${severity}] ${diagnostic}`);
+  const severity = connection?.severity ?? (/\bfatal\b/i.test(message) ? 'FATAL' : /\berror\b/i.test(message) ? 'ERROR'
+    : /\bwarn(?:ing)?\b/i.test(message) ? 'WARN' : 'INFO');
+  log(`[${coreName}, ${['stdout', 'stderr'].includes(streamName) ? streamName : 'output'}, ${severity}] ${entry}`);
 }
 
 function corePath() {
@@ -816,7 +940,7 @@ function probeHttpConnect(port, timeoutMs = 12000) {
   });
 }
 
-async function waitForVerifiedTunnel(child, port, timeoutMs = 8000, signal, stage = () => {}) {
+async function waitForVerifiedTunnel(child, port, timeoutMs = 8000, signal, stage = () => {}, connectivityOptions) {
   await waitForLocalPort(child, port, 20000, 'sing-box', signal,
     () => stage('Windows ещё подготавливает VPN-интерфейс; ожидаем готовности локального ядра.'));
   stage('Системный туннель и локальный порт готовы.');
@@ -829,11 +953,15 @@ async function waitForVerifiedTunnel(child, port, timeoutMs = 8000, signal, stag
     if (child.localFailure) throw connectionError('TUN_FAILED', child.localFailureMessage || connectionErrorMessages.local);
     if (child.exitCode !== null) throw connectionError('ENGINE_FAILED', 'VPN-ядро завершилось до установки соединения.');
     const authBefore = (child.authErrorCount || 0) + (xrayProcess?.authErrorCount || 0);
+    let failureLabel = 'ошибка проверки';
+    let retryDelayMs = 250;
     try {
-      const result = await checkTunnelReadiness(port, Math.min(3000, deadline - Date.now()), signal);
+      const result = await checkTunnelReadiness(port, Math.min(3000, deadline - Date.now()), signal, connectivityOptions);
       if (result.status !== 'ok') {
         if ((child.authErrorCount || 0) + (xrayProcess?.authErrorCount || 0) > authBefore)
           throw connectionError('AUTH_FAILED', connectionErrorMessages.auth);
+        failureLabel = readinessFailureLabel(result);
+        if (result.status === 'timeout') retryDelayMs = 500;
         throw new Error(result.kind === 'dns' ? 'DNS через туннель не отвечает' : 'нет защищённого ответа от проверочных адресов');
       }
       stage('Защищённое соединение и DNS через туннель проверены.');
@@ -842,8 +970,8 @@ async function waitForVerifiedTunnel(child, port, timeoutMs = 8000, signal, stag
       if (error.code === 'AUTH_FAILED') throw error;
       lastError = error;
       if (signal?.aborted) throw connectionError('ABORT_ERR', 'Подключение отменено.');
-      log('Защищённая проверка неуспешна; повтор через 250 мс.');
-      await new Promise((resolve) => setTimeout(resolve, 250));
+      stage(`Защищённая проверка неуспешна (${failureLabel}). Повтор через ${retryDelayMs} мс.`);
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
   }
   throw new Error(`VPN-сервер не подтвердил соединение: ${lastError?.message || 'тайм-аут'}.`);
@@ -1011,7 +1139,7 @@ function scheduleFailover(reason) {
       state.status = 'reconnecting';
       state.error = '';
       state.warning = 'Выбранный сервер недоступен. Ожидаем его восстановления. Исключения продолжают работать напрямую.';
-      log(`Сервер недоступен: ${reason}. Локальный туннель сохранён; проверяем тот же сервер каждые 10 секунд.`);
+      log(`Сервер недоступен: ${reason}. Локальный туннель сохранён; проверяем тот же сервер каждые 10 секунд.`, 'server-unavailable');
       pushState();
       return;
     }
@@ -1027,6 +1155,8 @@ function scheduleFailover(reason) {
     });
     return;
   }
+  const switchTrace = beginServerSwitch('авто');
+  switchTrace('Сбой обнаружен', switchNetworkState());
   connectionNotices.lost();
   const failedId = state.selectedServerId;
   automaticRecoveryActive = true;
@@ -1034,10 +1164,12 @@ function scheduleFailover(reason) {
   recordResult(selectionHistory().history, failedId, { status: 'error', reason: 'network' });
   if (failedId) failedServerIds.add(failedId);
   const next = nextFailoverServer(failedId);
+  if (next) switchTrace('Резерв выбран', journalProfileLabel(next.id, next.transport));
   const disconnectId = manualDisconnectId;
 
   state.error = '';
   if (!next) {
+    switchTrace('Автопереключение завершено', 'нет доступного резерва');
     connectionNotices.failed();
     automaticRecoveryActive = false;
     const warning = failedServerIds.size > 1
@@ -1050,7 +1182,7 @@ function scheduleFailover(reason) {
       if (manualStopSince(disconnectId)) return;
       state.status = 'error';
       state.warning = warning;
-      log(`Автопереключение остановлено: ${reason}`);
+      log(`Автопереключение остановлено: ${reason}`, 'server-unavailable');
       pushState();
     });
     return;
@@ -1059,7 +1191,7 @@ function scheduleFailover(reason) {
   const failedName = failed?.name || 'Текущий сервер';
   state.status = 'reconnecting';
   state.warning = `Сервер «${failedName}» недоступен. Через 2 секунды переключимся на «${next.name}».`;
-  log(`Сервер недоступен: ${reason}. Запланировано переключение на ${next.name}.`);
+  log(`Сервер недоступен: ${reason}. Запланировано переключение на ${next.name}.`, 'reconnecting');
   pushState();
 
   const subscriptionId = state.activeSubscriptionId;
@@ -1080,9 +1212,10 @@ function scheduleFailover(reason) {
       await saveState();
       if (manualStopSince(disconnectId) || !automaticRecoveryActive) return;
       pushState();
-      await startTunnel({ automatic: true });
+      await startTunnel({ automatic: true, switchTrace });
     } catch (error) {
       if (manualStopSince(disconnectId)) return;
+      switchTrace('Автопереключение завершилось ошибкой');
       automaticRecoveryActive = false;
       state.status = 'error';
       state.warning = `Не удалось автоматически переключить сервер: ${error.message}`;
@@ -1094,6 +1227,9 @@ function scheduleFailover(reason) {
 }
 
 async function stopTunnel({ keepRecovery = false, immediate = false, operationId, keepNetwork = false } = {}) {
+  speedTestController?.abort();
+  googleRegionController?.abort();
+  serverSwitchProbe?.abort();
   awaitingServerRecovery = false;
   clearTimeout(networkRetryTimer);
   if (operationId === undefined && !keepNetwork) { networkRetryAttempt = 0; networkRetryAt = 0; }
@@ -1123,6 +1259,7 @@ async function stopTunnel({ keepRecovery = false, immediate = false, operationId
   }
   const coreToStop = coreProcess;
   const xrayToStop = xrayProcess;
+  coreToStop?.sessionTelemetry?.resetExit();
   coreProcess = null;
   xrayProcess = null;
   activeHealthPort = 0;
@@ -1164,7 +1301,8 @@ async function pauseForNetwork(cause = 'offline') {
     interfaces: 'смена сетевых интерфейсов',
     offline: 'Windows сообщает об отсутствии сети'
   }[cause] || 'изменение доступности сети';
-  log(`VPN приостановлен: ${causeLabel}.`);
+  if (cause === 'suspend') journalActivity.finishOutage('suspended');
+  log(`VPN приостановлен: ${causeLabel}.`, cause === 'offline' && state.status === 'connected' ? 'network-offline' : 'paused');
   networkRecheckNeeded = false;
   networkReconnect = true;
   networkRetryAt = 0;
@@ -1189,13 +1327,14 @@ async function checkChangedNetwork() {
   const checkedServerId = state.selectedServerId;
   const checkedOperation = tunnelOperationId;
   const checkedSignature = networkSignature;
+  const connectivityOptions = { staggerMs: probeStaggerMs(servers().find(item => item.id === checkedServerId)) };
   const stillCurrent = () => coreProcess === checkedCore && checkedCore.exitCode === null
     && activeHealthPort === checkedPort && state.selectedServerId === checkedServerId
     && tunnelOperationId === checkedOperation && networkSignature === checkedSignature
     && !networkSuspended && !networkReconnect && !networkTransition && electronNet?.isOnline() !== false
     && ['connected', 'reconnecting'].includes(state.status);
   const check = async () => {
-    try { return await checkTunnelReadiness(checkedPort); }
+    try { return await checkTunnelReadiness(checkedPort, undefined, undefined, connectivityOptions); }
     catch { return { status: 'error' }; }
   };
   networkRecheckNeeded = false;
@@ -1213,13 +1352,13 @@ async function checkChangedNetwork() {
         result = await check();
         if (!stillCurrent()) return;
         if (result.status !== 'ok' && Date.now() >= confirmationDeadline) {
-          log('После смены сети VPN недоступен в течение 10 секунд; восстанавливаем подключение.');
+          log('После смены сети VPN недоступен в течение 10 секунд; восстанавливаем подключение.', 'network-failed');
           await pauseForNetwork('interfaces');
           return;
         }
       }
       if (activePool) activePool.activeConfirmedAt = Date.now();
-      log('VPN доступен после смены сети; действующий туннель сохранён.');
+      log('VPN доступен после смены сети; действующий туннель сохранён.', 'network-verified');
     } finally { healthCheckInFlight = false; }
   })();
   networkCheckInFlight = pending;
@@ -1260,11 +1399,61 @@ async function pollNetwork() {
   }
 }
 
-async function tryHotSwitch(automatic, operationId) {
+async function verifyServerBeforeSwitch(server) {
+  if (state.status !== 'connected' || !coreProcess || !activeHealthPort || server.protocol === 'hysteria2') return true;
+  const controller = new AbortController();
+  serverSwitchProbe = controller;
+  const operationId = tunnelOperationId;
+  const child = coreProcess;
+  const { signal } = controller;
+  const profile = journalProfileLabel(server.id, server.transport);
+  const stillCurrent = () => !signal.aborted && operationId === tunnelOperationId && child === coreProcess;
+  try {
+    const pool = activePool;
+    const port = pool?.upstreamInterface && pool.key === poolKey(state, servers()) && pool.probePorts.get(server.id);
+    let result;
+    if (port) {
+      result = await checkTunnelConnectivity(port, 5000, undefined, signal, { staggerMs: probeStaggerMs(server) });
+    } else {
+      const { interfaceName } = await detectWindowsDirectDns();
+      if (!stillCurrent()) return false;
+      if (interfaceName) {
+        result = await probeServer(server, corePath(), xrayPath(), { signal, upstreamInterface: interfaceName });
+      }
+    }
+    if (!stillCurrent()) return false;
+    if (result?.status === 'ok') return true;
+    if (result) serverLatencies.set(server.id, { status: result.status, ms: result.ms, kind: 'tunnel', checkedAt: Date.now() });
+    state.warning = result ? 'Выбранный сервер не прошёл проверку. Текущий VPN сохранён.'
+      : 'Не удалось определить физический интерфейс для проверки. Текущий VPN сохранён.';
+    const reason = result?.status === 'timeout' ? 'тайм-аут' : result ? 'ошибка проверки' : 'физический интерфейс недоступен';
+    log(`Профиль ${profile} не подтверждён (${reason}). Текущий VPN сохранён.`);
+    pushState();
+    return false;
+  } catch (error) {
+    if (!stillCurrent()) return false;
+    throw error;
+  } finally {
+    if (serverSwitchProbe === controller) serverSwitchProbe = undefined;
+  }
+}
+
+function hotSwitchUnavailable(pool) {
+  if (!pool) return 'пул не подготовлен';
+  if (!coreProcess || coreProcess.exitCode !== null || !activeHealthPort) return 'ядро или порт проверки недоступны';
+  if (!['connected', 'reconnecting'].includes(state.status)) return 'состояние туннеля изменилось';
+  if (pool.key !== poolKey(state, servers())) return 'конфигурация пула изменилась';
+  if (!pool.members.has(state.selectedServerId)) return 'сервер вне пула';
+  return undefined;
+}
+
+async function tryHotSwitch(automatic, operationId, switchTrace) {
   const pool = activePool;
-  if (!pool || !coreProcess || coreProcess.exitCode !== null || !activeHealthPort
-    || !['connected', 'reconnecting'].includes(state.status)
-    || pool.key !== poolKey(state, servers()) || !pool.members.has(state.selectedServerId)) return false;
+  const unavailable = hotSwitchUnavailable(pool);
+  if (unavailable) {
+    switchTrace?.('Горячий путь недоступен', unavailable);
+    return false;
+  }
   connectionController?.abort();
   latencyController?.abort();
   reserveController?.abort();
@@ -1274,55 +1463,131 @@ async function tryHotSwitch(automatic, operationId) {
   connectionController = controller;
   const child = coreProcess;
   const id = state.selectedServerId;
+  const previousId = pool.activeId;
+  const wasConnected = state.status === 'connected';
+  const target = servers().find(item => item.id === id);
+  const profile = journalProfileLabel(id, target?.transport);
+  const closePreviousConnections = async (selectedId) => {
+    try {
+      const { closed, missed } = await closeOldOutboundConnections(pool, selectedId, controller.signal);
+      if (closed || missed) switchTrace?.('Старые соединения селектора', `закрыто: ${closed}, без подтверждения: ${missed}`);
+    } catch {
+      if (!controller.signal.aborted) switchTrace?.('Не удалось проверить старые соединения селектора');
+    }
+  };
+  let phase = 'выбор выхода в ядре';
+  let outboundChanged = false;
+  child.sessionTelemetry?.resetExit();
   state.status = 'connecting'; state.error = ''; pushState();
   try {
+    switchTrace?.('Запрос к селектору', profile);
     await selectOutbound(pool, id, controller.signal);
-    const result = await waitForVerifiedTunnel(child, activeHealthPort, 8000, controller.signal, () => {});
+    outboundChanged = true;
+    switchTrace?.('Селектор подтвердил смену');
+    await closePreviousConnections(id);
+    phase = 'проверка защищённого соединения';
+    const result = await waitForVerifiedTunnel(child, activeHealthPort, 8000, controller.signal,
+      message => log(`Переключение на профиль ${profile}. ${message}`), { staggerMs: probeStaggerMs(target) });
     assertTunnelOperation(operationId, automatic);
     if (child !== coreProcess || child.exitCode !== null) throw new Error('Core stopped');
+    switchTrace?.('Новый выход ответил на защищённую проверку');
     pool.activeId = id;
     pool.activeConfirmedAt = Date.now();
     const memory = selectionHistory();
     recordResult(memory.history, id, result); memory.lastSuccessfulId = id;
     serverLatencies.set(id, result);
+    phase = 'сохранение состояния';
     await saveState();
     assertTunnelOperation(operationId, automatic);
     if (child !== coreProcess || child.exitCode !== null) throw new Error('Core stopped');
     state.status = 'connected'; state.warning = ''; automaticRecoveryActive = false;
     networkRetryAttempt = 0; networkRetryAt = 0;
     failedServerIds.clear();
+    switchTrace?.('Горячее переключение завершено', switchNetworkState());
     connectionNotices.connected(servers().find(item => item.id === id)?.name || 'VPN');
-    log('Сервер переключён без перезапуска TUN; защищённое соединение проверено.');
+    log(`Сервер переключён без перезапуска TUN. Защищённое соединение проверено. Профиль ${profile}.`, 'switched');
     scheduleReserveCheck();
     pushState();
     return true;
-  } catch {
-    if (controller.signal.aborted || operationId !== tunnelOperationId) return true;
-    log('Быстрое переключение не подтверждено; выполняется полная проверка подключения.');
+  } catch (error) {
+    if (controller.signal.aborted || operationId !== tunnelOperationId) {
+      switchTrace?.('Горячее переключение отменено', phase);
+      return true;
+    }
+    const reason = error?.code === 'AUTH_FAILED' ? 'сервер отклонил авторизацию'
+      : child.exitCode !== null ? 'ядро завершилось' : phase;
+    switchTrace?.('Горячая проверка не пройдена', reason);
+    if (!automatic && wasConnected && outboundChanged && previousId !== id && pool.activeId === previousId
+      && coreProcess === child && child.exitCode === null) {
+      let restored;
+      try {
+        switchTrace?.('Попытка вернуть прежний выход');
+        await selectOutbound(pool, previousId, controller.signal);
+        await closePreviousConnections(previousId);
+        const previousServer = servers().find(item => item.id === previousId);
+        restored = await checkTunnelReadiness(activeHealthPort, 3000, controller.signal, {
+          staggerMs: probeStaggerMs(previousServer)
+        });
+      } catch { /* Continue to full verification if the previous route cannot be confirmed. */ }
+      if (controller.signal.aborted || operationId !== tunnelOperationId) return true;
+      if (restored?.status === 'ok' && coreProcess === child && child.exitCode === null) {
+        state.selectedServerId = previousId;
+        switchTrace?.('Прежний выход подтверждён', switchNetworkState());
+        const saved = subscriptions();
+        const active = saved.find(item => item.id === state.activeSubscriptionId);
+        if (active) { active.selectedServerId = previousId; storeSubscriptions(saved); }
+        pool.activeConfirmedAt = Date.now();
+        let persisted = true;
+        try { await saveState(); }
+        catch { persisted = false; }
+        if (controller.signal.aborted || operationId !== tunnelOperationId) return true;
+        if (coreProcess !== child || child.exitCode !== null) return false;
+        state.status = 'connected';
+        state.warning = persisted ? 'Выбранный сервер не прошёл проверку. Предыдущий VPN восстановлен.'
+          : 'Предыдущий VPN восстановлен. Не удалось сохранить выбор сервера.';
+        log(`Быстрое переключение на профиль ${profile} не подтверждено (${reason}). Предыдущий VPN восстановлен без перезапуска TUN.`);
+        scheduleReserveCheck();
+        pushState();
+        return true;
+      }
+    }
+    log(`Быстрое переключение не подтверждено (${reason}). Выполняется полная проверка подключения. Профиль ${profile}.`);
     return false;
   } finally {
     if (connectionController === controller) connectionController = undefined;
   }
 }
 
-async function startTunnel({ automatic = false, retry = false } = {}) {
+async function startTunnel({ automatic = false, retry = false, switchTrace } = {}) {
+  serverSwitchProbe?.abort();
   if (!retry && !automatic) { networkRetryAttempt = 0; networkRetryAt = 0; }
   const operationId = ++tunnelOperationId;
   if (state.killSwitch !== 'off' && !isTunnelActive()) { state.status = 'connecting'; pushState(); }
-  try { await armGuard(coreProcess ? activeTunName : '-'); }
+  const reuseProtection = state.killSwitch !== 'off' && activePool?.activeId !== state.selectedServerId
+    && !networkSuspended && electronNet?.isOnline() !== false && !hotSwitchUnavailable(activePool);
+  switchTrace?.('Начало шага WFP', switchNetworkState());
+  let reusedProtection;
+  try { reusedProtection = await armGuard(coreProcess ? activeTunName : '-', reuseProtection); }
   catch (error) {
+    switchTrace?.('Ошибка применения WFP');
     if (operationId === tunnelOperationId) { state.status = 'error'; state.error = error.message; pushState(); }
     throw error;
   }
-  if (operationId !== tunnelOperationId) return;
+  switchTrace?.(reusedProtection ? 'Фильтры WFP сохранены' : 'Шаг WFP завершён', switchNetworkState());
+  if (operationId !== tunnelOperationId) {
+    switchTrace?.('Переключение отменено');
+    return;
+  }
   if (networkSuspended || electronNet?.isOnline() === false) {
+    switchTrace?.('Переключение приостановлено', 'сеть недоступна или система приостановлена');
     if (!isTunnelActive()) state.status = 'connecting';
     await pauseForNetwork(networkSuspended ? 'suspend' : 'offline');
     return;
   }
   networkReconnect = false;
-  if (await tryHotSwitch(automatic, operationId)) return;
+  if (await tryHotSwitch(automatic, operationId, switchTrace)) return;
   if (operationId !== tunnelOperationId) return;
+  switchTrace?.('Начато полное переподключение', switchNetworkState());
   const startedAt = Date.now();
   const stage = (message) => log(`[Подключение ${operationId}, +${Date.now() - startedAt} мс] ${message}`);
   stage(automatic ? 'Автоматическое переключение сервера.' : retry ? 'Повторное подключение после смены сети.' : 'Подключение запрошено.');
@@ -1366,6 +1631,8 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
       throw connectionError('LOCAL_CONFIG', 'Добавьте хотя бы одно приложение для VPN.');
     }
     const requestedServerId = server.id;
+    const directDns = await detectWindowsDirectDns();
+    assertTunnelOperation(operationId, automatic);
     const candidates = state.connectionStrategy === 'manual' ? [server]
       : rankCandidates(servers().filter(item => isSupportedTransport(item.transport)), {
         selectedId: server.id, lastSuccessfulId: memory.lastSuccessfulId,
@@ -1385,6 +1652,7 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
       stage(`Проверка кандидата ${label}; транспорт: ${candidate.transport}.`);
       return probeServer(candidate, executable, xrayExecutable, {
         signal: probeSignal,
+        upstreamInterface: directDns.interfaceName,
         onStage: (name, ms) => stage(`Кандидат ${label}: ${name}, ${ms} мс.`)
       });
     }, {
@@ -1420,8 +1688,6 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
     pushState();
     stage('Сервер выбран; готовим проверку основного туннеля.');
     stage(`DNS готов; сервер: ${crypto.createHash('sha256').update(server.id).digest('hex').slice(0, 12)}; транспорт: ${server.transport}; режим: ${state.mode}.`);
-    assertTunnelOperation(operationId, automatic);
-    const directDns = await detectWindowsDirectDns();
     assertTunnelOperation(operationId, automatic);
     stage(`Прямой DNS: UDP IPv4; источник ${directDns.source === 'windows-interface' ? 'сетевой интерфейс Windows' : 'резервный публичный резолвер'}; маршрут direct; физический выход ${directDns.interfaceName ? 'зафиксирован' : 'не определён, используется auto-detect'}.`);
     const poolCandidates = [resolvedServer, ...rankCandidates(servers().filter(item => isSupportedTransport(item.transport)
@@ -1495,7 +1761,7 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
           try { runningCore.kill('SIGTERM'); } catch {}
         }
         if (!['connecting', 'disconnecting'].includes(state.status)) {
-          log(`Xray завершился неожиданно: код ${Number.isInteger(code) ? code : 'не указан'}.`);
+          log(`Xray завершился неожиданно: код ${Number.isInteger(code) ? code : 'не указан'}.`, 'core-exit');
           scheduleFailover(`XHTTP-движок остановился${code ? ` с кодом ${code}` : ''}`);
         }
       });
@@ -1531,18 +1797,25 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
       tunName,
       systemIPv6Disabled: systemIPv6.disabled,
       systemIPv6Components: systemIPv6.components,
-      ruleSetPaths
+      ruleSetPaths,
+      logBlockEvents: true
     });
     const tun = config.inbounds.find(item => item.type === 'tun');
     stage(`TUN: IPv4 ${tun.address.some(address => !address.includes(':')) ? 'включён' : 'выключен'}; IPv6 ${tun.address.some(address => address.includes(':')) ? 'включён' : 'выключен'}; стек ${tun.stack}; auto_route ${tun.auto_route}; strict_route ${tun.strict_route}; политика IPv6 ${state.ipv6Policy}; DNS ${state.dnsPolicy}; Kill switch ${state.killSwitch}.`);
+    const configWithoutClash = JSON.stringify(config);
+    const routeWithoutPool = { ...config.route, rules: config.route.rules.slice() };
+    let clashApi = configureClashApi(config, await allocateLoopbackPort());
     const singleConfig = JSON.stringify(config);
     const probePorts = new Map();
     for (const candidate of poolCandidates) {
       if (candidate.protocol === 'hysteria2') continue;
       if (candidate.transport !== 'xhttp' || bridgePorts.has(candidate.id)) probePorts.set(candidate.id, await allocateLoopbackPort(true));
     }
-    let pool = preparePool(config, resolvedServer, poolCandidates, await allocateLoopbackPort(), bridgePorts, probePorts);
-    if (pool) pool.key = poolKey(state, servers());
+    let pool = preparePool(config, resolvedServer, poolCandidates, clashApi, bridgePorts, probePorts);
+    if (pool) {
+      pool.key = poolKey(state, servers());
+      pool.upstreamInterface = directDns.interfaceName;
+    }
     assertTunnelOperation(operationId, automatic);
     coreConfigFile = path.join(runtimeDir(), `config-${crypto.randomUUID()}.json`);
     coreConfigPath = coreConfigFile;
@@ -1550,11 +1823,25 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
     try {
       await validateCoreConfig(executable, ['check', '-c', coreConfigFile], 'Проверка конфигурации завершилась ошибкой.', signal);
     } catch (error) {
-      if (!pool || signal.aborted) throw error;
-      pool = null;
-      await fsp.writeFile(coreConfigFile, singleConfig, { mode: 0o600 });
-      await validateCoreConfig(executable, ['check', '-c', coreConfigFile], 'Проверка конфигурации завершилась ошибкой.', signal);
-      stage('Резервная группа отклонена ядром; используется проверенный основной профиль.');
+      if (signal.aborted) throw error;
+      if (pool) {
+        pool = null;
+        await fsp.writeFile(coreConfigFile, singleConfig, { mode: 0o600 });
+        try {
+          await validateCoreConfig(executable, ['check', '-c', coreConfigFile], 'Проверка конфигурации завершилась ошибкой.', signal);
+          stage('Резервная группа отклонена ядром; используется проверенный основной профиль.');
+        } catch (singleError) {
+          if (signal.aborted) throw singleError;
+          clashApi = undefined;
+        }
+      } else {
+        clashApi = undefined;
+      }
+      if (!clashApi) {
+        await fsp.writeFile(coreConfigFile, configWithoutClash, { mode: 0o600 });
+        await validateCoreConfig(executable, ['check', '-c', coreConfigFile], 'Проверка конфигурации завершилась ошибкой.', signal);
+        stage('Clash API отклонён ядром; счётчики трафика недоступны.');
+      }
     }
     stage('Конфигурация sing-box проверена; запуск ядра.');
     assertTunnelOperation(operationId, automatic);
@@ -1572,6 +1859,7 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
     child.stdin?.on('error', () => {});
     startedCore = child;
     coreProcess = child;
+    child.singBoxConnections = new Map();
     attachCoreLogReader(child.stdout, line => readDiagnosticCoreLog(child, 'sing-box', line, 'stdout'));
     attachCoreLogReader(child.stderr, line => readDiagnosticCoreLog(child, 'sing-box', line, 'stderr'));
     child.on('error', (error) => {
@@ -1587,6 +1875,7 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
       if (coreProcess !== child) return;
       const counts = child.startupLineCounts || { stdout: 0, stderr: 0 };
       stage(`sing-box завершился; код: ${Number.isInteger(code) ? code : 'не указан'}; stdout ${counts.stdout}, stderr ${counts.stderr}; последний признак: ${child.startupLastDiagnostic || 'распознанных сообщений нет'}.`);
+      child.sessionTelemetry?.resetExit();
       coreProcess = null;
       activeHealthPort = 0;
       removeRuntimeConfig(coreConfigFile);
@@ -1596,7 +1885,7 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
         try { runningXray.kill('SIGTERM'); } catch {}
       }
       if (!['connecting', 'disconnecting'].includes(state.status)) {
-        log(`VPN-ядро завершилось неожиданно: код ${Number.isInteger(code) ? code : 'не указан'}.`);
+        log(`VPN-ядро завершилось неожиданно: код ${Number.isInteger(code) ? code : 'не указан'}.`, 'core-exit');
         scheduleFailover(`VPN-туннель остановился${code ? ` с кодом ${code}` : ''}`);
       } else {
         if (state.status === 'disconnecting') {
@@ -1608,14 +1897,19 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
 
     if (state.killSwitch !== 'off') {
       await waitForLocalPort(child, healthPort, 8000, 'sing-box', signal);
+      switchTrace?.('Начало шага WFP для нового TUN', `TUN=${tunName}`);
       await armGuard(tunName);
+      switchTrace?.('Шаг WFP для нового TUN завершён', `TUN=${tunName}`);
       assertTunnelOperation(operationId, automatic);
     }
     activeTunName = tunName;
-    const verifiedLatency = await waitForVerifiedTunnel(child, healthPort, 8000, signal, stage);
+    const verifiedLatency = await waitForVerifiedTunnel(child, healthPort, 8000, signal, stage, {
+      staggerMs: probeStaggerMs(server)
+    });
     stage(`Защищённое соединение подтверждено; проверка: ${verifiedLatency.ms} мс.`);
     assertTunnelOperation(operationId, automatic);
     if (coreProcess !== child || child.exitCode !== null) throw connectionError('ENGINE_FAILED', 'VPN-ядро остановилось после проверки соединения.');
+    switchTrace?.('Новый выход ответил на защищённую проверку');
     await removeRuntimeConfig(coreConfigFile);
     await removeRuntimeConfig(xrayConfigFile);
     assertTunnelOperation(operationId, automatic);
@@ -1631,6 +1925,11 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
     await saveState();
     assertTunnelOperation(operationId, automatic);
     if (coreProcess !== child || child.exitCode !== null) throw connectionError('ENGINE_FAILED', 'VPN-ядро остановилось до завершения подключения.');
+    child.sessionTelemetry = createSessionTelemetry(clashApi, healthPort);
+    child.clashApi = clashApi;
+    child.routePreview = { route: pool ? config.route : routeWithoutPool, executable,
+      hasIpv6: tun.address.some(address => address.includes(':')) };
+    child.leakTestDns = config.dns;
     state.status = 'connected';
     networkRetryAttempt = 0; networkRetryAt = 0;
     connectionNotices.connected(server.name);
@@ -1650,11 +1949,14 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
       }, 8000);
       warningClearTimer.unref?.();
     }
-    log(useXray ? 'Соединение через Xray проверено и туннель запущен.' : 'VPN-соединение проверено и туннель запущен.');
+    log(useXray ? 'Соединение через Xray проверено и туннель запущен.' : 'VPN-соединение проверено и туннель запущен.',
+      automatic ? 'recovered' : 'connected');
+    switchTrace?.('Полное переподключение завершено', switchNetworkState());
     scheduleReserveCheck();
     pushState();
   } catch (error) {
     const staleOperation = operationId !== tunnelOperationId || error.code === 'TUNNEL_SUPERSEDED' || signal.aborted;
+    switchTrace?.(staleOperation ? 'Полное переподключение отменено' : 'Полное переподключение завершилось ошибкой');
     if (!staleOperation && error.code === 'CORE_READY_TIMEOUT' && error.diagnostic)
       stage(`Диагностика запуска: ${error.diagnostic}`);
     if (coreProcess === startedCore) coreProcess = null;
@@ -1670,7 +1972,10 @@ async function startTunnel({ automatic = false, retry = false } = {}) {
     state.error = ['NO_CANDIDATES', 'NO_WORKING_SERVER'].includes(error.code) ? error.message
       : reason === 'local' ? error.message : connectionErrorMessages[reason];
     stage(`Ошибка подключения: ${reason}; код: ${error.code || 'NETWORK_FAILED'}.`);
-    if (startedCore && ['auth', 'profile'].includes(reason)) recordResult(memory.history, server.id, {status:'error',reason});
+    if (startedCore && (['auth', 'profile'].includes(reason) || (reason === 'network' && state.connectionStrategy === 'auto'))) {
+      recordResult(memory.history, server.id, {status:'error',reason});
+      if (reason === 'network') failedServerIds.add(server.id);
+    }
     await saveState();
     if (operationId !== tunnelOperationId) return;
     if (error.code === 'RECOVERY_CANCELLED' || (automatic && !automaticRecoveryActive)) {
@@ -1971,6 +2276,109 @@ app.whenReady().then(async () => {
   }
 
   ipcMain.handle('state:get', () => publicState());
+  ipcMain.handle('session:telemetry', async (event) => {
+    if (event.sender !== mainWindow?.webContents || state.status !== 'connected' || !activeHealthPort) return null;
+    const child = coreProcess;
+    const operationId = tunnelOperationId;
+    const telemetry = await child?.sessionTelemetry?.sample();
+    return state.status === 'connected' && child === coreProcess && operationId === tunnelOperationId
+      ? telemetry : null;
+  });
+  ipcMain.handle('google-region:cancel', () => { googleRegionController?.abort(); });
+  ipcMain.handle('google-region:start', async (event, serverIds, interactiveConsent = false) => {
+    if (googleRegionController || speedTestController) throw new Error('Проверка уже выполняется.');
+    if (Date.now() < googleRegionRetryAt) {
+      return { status: 'rate-limited', retryAt: googleRegionRetryAt, results: [] };
+    }
+    const subscriptionId = state.activeSubscriptionId;
+    const candidates = selectSpeedCandidates(servers(), serverIds, 'Отметьте серверы для проверки страны по Google.');
+    interactiveConsent = interactiveConsent === true && candidates.length === 1;
+    const controller = new AbortController();
+    googleRegionController = controller;
+    const abortIfStale = setInterval(() => {
+      if (event.sender.isDestroyed() || state.activeSubscriptionId !== subscriptionId) controller.abort();
+    }, 100);
+    const send = value => { if (!event.sender.isDestroyed()) event.sender.send('google-region:progress', value); };
+    const results = [];
+    let consecutiveChallenges = 0;
+    try {
+      const upstream = await detectWindowsDirectDns();
+      for (const [index, server] of candidates.entries()) {
+        if (index) await delay(1500, undefined, { signal: controller.signal }).catch(() => {});
+        if (controller.signal.aborted) break;
+        const context = { subscriptionId, serverId: server.id, index: index + 1, total: candidates.length };
+        send({ ...context, status: 'checking' });
+        const probe = await probeServer(server, corePath(), xrayPath(), {
+          signal: controller.signal, upstreamInterface: upstream.interfaceName,
+          timeoutMs: 16000 + (interactiveConsent ? CONSENT_TIMEOUT_MS : SEARCH_TIMEOUT_MS),
+          withProxy: (port, signal) => checkGoogleRegion(port, signal, {
+            interactiveConsent, onConsent: () => send({ ...context, status: 'waiting-for-consent' })
+          })
+        });
+        if (controller.signal.aborted) break;
+        const measurement = probe.measurement?.status === 'cancelled' ? undefined : probe.measurement;
+        const result = { ...context, ...(measurement || {
+          status: probe.status === 'timeout' || probe.measurement ? 'tunnel-timeout' : 'tunnel-error'
+        }) };
+        results.push(result);
+        send(result);
+        consecutiveChallenges = result.status === 'challenge' ? consecutiveChallenges + 1 : 0;
+        if (result.status === 'rate-limited' || consecutiveChallenges >= 3) {
+          googleRegionRetryAt = Date.now() + 60000;
+          return { status: 'rate-limited', reason: result.status, retryAt: googleRegionRetryAt, results };
+        }
+      }
+      return { status: controller.signal.aborted ? 'cancelled' : 'complete', results };
+    } finally {
+      clearInterval(abortIfStale);
+      googleRegionController = undefined;
+    }
+  });
+  ipcMain.handle('speed:cancel', () => { speedTestController?.abort(); });
+  ipcMain.handle('speed:start', async (event, mode, serverIds) => {
+    if (Date.now() < speedRetryAt) throw new Error(`Тестовый сервер ограничил проверки. Повторите через ${Math.ceil((speedRetryAt - Date.now()) / 1000)} с.`);
+    if (speedTestController || googleRegionController) throw new Error('Проверка уже выполняется.');
+    const subscriptionId = state.activeSubscriptionId;
+    const candidates = selectSpeedCandidates(servers(), serverIds);
+    if (!candidates.length) throw new Error('В активной подписке нет серверов для проверки.');
+    const controller = new AbortController();
+    speedTestController = controller;
+    const monitor = setInterval(() => {
+      if (event.sender.isDestroyed() || state.activeSubscriptionId !== subscriptionId) controller.abort();
+    }, 100);
+    try {
+      const results = [];
+      const upstream = await detectWindowsDirectDns();
+      const send = value => { if (!event.sender.isDestroyed()) event.sender.send('speed:progress', value); };
+      for (const [index, server] of candidates.entries()) {
+        if (controller.signal.aborted) break;
+        const context = { subscriptionId, serverId: server.id, serverName: server.name, index: index + 1, total: candidates.length };
+        send({ ...context, phase: 'warming' });
+        const probe = await probeServer(server, corePath(), xrayPath(), {
+          signal: controller.signal, upstreamInterface: upstream.interfaceName, timeoutMs: mode === 'full' ? 85000 : 30000,
+          withProxy: async (proxyPort, signal) => {
+            try {
+              return await measureSpeed({ proxyPort, signal, mode,
+                onProgress: value => send({ ...context, ...value }) });
+            } catch (error) { return { status: 'error', error: error.message, code: error.code,
+              retryAt: error.retryAt, downloadMbps: error.downloadMbps, phases: error.phases, idle: error.idle }; }
+          }
+        });
+        const result = { ...context, ...(probe.measurement || { status: probe.status === 'cancelled' ? 'cancelled' : 'error',
+          error: 'Не удалось установить проверочное соединение.' }) };
+        results.push(result);
+        send({ ...result, phase: 'result' });
+        if (result.code === 'RATE_LIMITED') {
+          speedRetryAt = result.retryAt || Date.now() + 60000;
+          return { status: 'rate-limited', retryAt: speedRetryAt, results };
+        }
+      }
+      return { status: controller.signal.aborted ? 'cancelled' : 'complete', results };
+    } finally {
+      clearInterval(monitor);
+      if (speedTestController === controller) speedTestController = undefined;
+    }
+  });
   ipcMain.handle('storage:restore-backup', async () => {
     if (!settingsReadOnly || !settingsBackupAvailable) throw new Error('Доступной резервной копии настроек нет.');
     const confirmation = await dialog.showMessageBox(mainWindow, {
@@ -1996,6 +2404,28 @@ app.whenReady().then(async () => {
   ipcMain.handle('subscription:delete', async (_event, id) => deleteSubscription(String(id || '')));
   ipcMain.handle('subscription:select', async (_event, id) => selectSubscription(String(id || '')));
   ipcMain.handle('subscription:refresh', () => refreshSubscription());
+  ipcMain.handle('servers:set-favorite', (_event, subscriptionId, serverId, favorite) => {
+    const pending = favoriteSaveQueue.catch(() => {}).then(() => setServerFavorite(subscriptionId, serverId, favorite));
+    favoriteSaveQueue = pending;
+    return pending;
+  });
+  ipcMain.handle('update:check', async (event) => {
+    if (event.sender !== mainWindow?.webContents) return null;
+    if (updateBusy) throw new Error('Дождитесь завершения текущего обновления.');
+    updateBusy = true;
+    try {
+      const offer = await signedUpdates.checkOnline(releaseChannel);
+      if (offer.status === 'unpublished') return 'В канале обновлений пока нет подписанного релиза.';
+      if (offer.status === 'current') return 'Новых версий нет.';
+      const size = (offer.size / 1048576).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
+      if (!await confirmApplicationUpdate(offer.version,
+        `Подпись релиза проверена. Клиент скачает ${size} МиБ, проверит файл и откроет установщик.`,
+        'Скачать и установить')) return 'Отменено.';
+      event.sender.send('update:status', 'Скачиваем и проверяем установщик…');
+      const generation = await signedUpdates.stageOnline(offer, releaseChannel);
+      return await launchSignedInstaller(generation, offer.version);
+    } finally { updateBusy = false; }
+  });
   ipcMain.handle('update:install', async () => {
     if (updateBusy) throw new Error('Дождитесь завершения текущего обновления.');
     updateBusy = true;
@@ -2031,13 +2461,46 @@ app.whenReady().then(async () => {
   ipcMain.handle('network:diagnose', async () => {
     const port = activeHealthPort;
     if (!port || state.status !== 'connected') return 'Сначала подключите VPN. Проверка использует локальный выход VPN и не подтверждает отсутствие утечек всех приложений.';
+    const server = servers().find(item => item.id === state.selectedServerId);
     const [tls, dns, guard] = await Promise.all([
-      checkTunnelConnectivity(port, 5000), require('./dns-health').checkDns(port, 5000),
+      checkTunnelConnectivity(port, 5000, undefined, undefined, { staggerMs: probeStaggerMs(server) }),
+      require('./dns-health').checkDns(port, 5000),
       networkGuard?.inspect().catch(() => null)
     ]);
     if (activeHealthPort !== port) return 'Подключение изменилось во время проверки. Повторите проверку.';
     const tun = Object.entries(os.networkInterfaces()).find(([name]) => name === activeTunName)?.[1] || [];
     return `Выход VPN: ${tls.status === 'ok' ? 'доступен' : 'ошибка'}. DNS через VPN: ${dns.status === 'ok' ? 'работает' : 'ошибка'}. IPv6-интерфейс: ${tun.some(a => a.family === 'IPv6') ? 'есть' : 'не обнаружен'}. Kill switch: ${guard === null ? 'не удалось проверить' : guard ? 'активен' : 'выключен'}. Это проверка VPN-выхода; для проверки утечек конкретного приложения нужен отдельный сетевой тест.`;
+  });
+  let leakTestBusy = false;
+  ipcMain.handle('network:leak-test', async (event) => {
+    if (event.sender !== mainWindow?.webContents) return null;
+    const child = coreProcess;
+    const port = activeHealthPort;
+    if (!port || state.status !== 'connected' || !child?.routePreview) return 'Сначала подключите VPN.';
+    if (leakTestBusy) return 'Проверка уже выполняется.';
+    const operationId = tunnelOperationId;
+    const serverId = state.selectedServerId;
+    const stillCurrent = () => child === coreProcess && port === activeHealthPort && operationId === tunnelOperationId
+      && serverId === state.selectedServerId && !connectionController && state.status === 'connected';
+    const changed = 'Подключение изменилось. Повторите проверку.';
+    if (!stillCurrent()) return changed;
+    const controller = new AbortController();
+    leakTestBusy = true;
+    const watch = setInterval(() => { if (!stillCurrent()) controller.abort(); }, 100);
+    try {
+      const report = await runLeakTest({ port, active: child.routePreview,
+        dns: child.leakTestDns, signal: controller.signal });
+      return !controller.signal.aborted && stillCurrent() ? report : changed;
+    } finally {
+      clearInterval(watch);
+      leakTestBusy = false;
+    }
+  });
+  ipcMain.handle('subscription:paste', async (event) => {
+    if (event.sender !== mainWindow?.webContents) return null;
+    const text = await clipboard.readText();
+    if (!text.trim()) throw new Error('В буфере обмена нет текста. Скопируйте ссылку или ключ.');
+    return validateSource(text);
   });
   ipcMain.handle('subscription:import-file', async (_event, image) => {
     const result = await dialog.showOpenDialog(mainWindow, { title: image ? 'Загрузить картинку с QR-кодом' : 'Импортировать список ключей',
@@ -2050,7 +2513,10 @@ app.whenReady().then(async () => {
     storeSubscriptions(organizeSubscriptions(subscriptions(), state.activeSubscriptionId, change));
     await saveState(); pushState(); return publicState();
   });
-  ipcMain.handle('servers:ping', () => refreshServerLatencies());
+  ipcMain.handle('servers:ping', () => {
+    if (googleRegionController) throw new Error('Дождитесь окончания проверки страны по Google.');
+    return refreshServerLatencies();
+  });
   ipcMain.handle('recovery:cancel', async () => {
     cancelAutomaticRecovery({ clearWarning: false });
     await manualDisconnect();
@@ -2214,9 +2680,36 @@ app.whenReady().then(async () => {
     // Validate all new fields before mutating any preferences.
     const customRouting = update.customRouting === undefined ? undefined : normalizeRouting(update.customRouting);
     const dnsPreset = update.dnsPreset === undefined ? undefined : normalizeDns(update.dnsPreset);
-    const killSwitch = update.killSwitch === undefined ? state.killSwitch : normalizeKillSwitch(update.killSwitch);
+    const requestedKillSwitch = update.killSwitch === undefined ? undefined : normalizeKillSwitch(update.killSwitch);
     const ipv6Policy = update.ipv6Policy === undefined ? state.ipv6Policy : normalizeIpv6(update.ipv6Policy);
     const dnsPolicy = update.dnsPolicy === undefined ? state.dnsPolicy : normalizeDnsPolicy(update.dnsPolicy);
+    const requestedServerId = update.selectedServerId;
+    let switchTrace;
+    if (typeof requestedServerId === 'string') {
+      const selected = servers().find(item => item.id === requestedServerId);
+      if (!selected) throw new Error('Выбранный сервер не найден. Обновите подписку.');
+      if (!isSupportedTransport(selected.transport)) {
+        throw new Error(`${String(selected.transport).toUpperCase()} пока не поддерживается встроенным VPN-движком. Выберите сервер TCP/REALITY из списка.`);
+      }
+      serverSwitchProbe?.abort();
+      if (requestedServerId !== state.selectedServerId) {
+        if (isTunnelActive()) {
+          switchTrace = beginServerSwitch('вручную');
+          switchTrace('Сервер выбран', `${journalProfileLabel(selected.id, selected.transport)} | ${switchNetworkState()}`);
+          switchTrace('Начало предварительной проверки');
+        }
+        let accepted;
+        try { accepted = await verifyServerBeforeSwitch(selected); }
+        catch (error) {
+          switchTrace?.('Ошибка предварительной проверки');
+          throw error;
+        }
+        switchTrace?.(accepted ? 'Этап предварительной проверки завершён' : 'Смена отклонена на предварительной проверке');
+        if (!accepted) return publicState();
+      }
+      if (manualStopSince(disconnectId)) return publicState();
+    }
+    const killSwitch = requestedKillSwitch ?? state.killSwitch;
     if (killSwitch !== 'off') guardArguments({ ...state, ...update, customRouting: customRouting || state.customRouting }, guardCores());
     const tunnelRunning = isTunnelActive();
     let routingChanged = false;
@@ -2252,23 +2745,18 @@ app.whenReady().then(async () => {
       state.mode = update.mode;
       routingChanged = true;
     }
-    if (typeof update.selectedServerId === 'string') {
-      const selected = servers().find((item) => item.id === update.selectedServerId);
-      if (!selected) throw new Error('Выбранный сервер не найден. Обновите подписку.');
-      if (!isSupportedTransport(selected.transport)) {
-        throw new Error(`${String(selected.transport).toUpperCase()} пока не поддерживается встроенным VPN-движком. Выберите сервер TCP/REALITY из списка.`);
-      }
+    if (typeof requestedServerId === 'string') {
       if (state.connectionStrategy !== 'manual') {
         state.connectionStrategy = 'manual';
         preferenceChanged = true;
         routingChanged ||= ['connecting', 'reconnecting'].includes(state.status);
       }
-      if (state.selectedServerId !== update.selectedServerId) {
-        state.selectedServerId = update.selectedServerId;
+      if (state.selectedServerId !== requestedServerId) {
+        state.selectedServerId = requestedServerId;
         const saved = subscriptions();
         const active = saved.find((item) => item.id === state.activeSubscriptionId);
         if (active) {
-          active.selectedServerId = update.selectedServerId;
+          active.selectedServerId = requestedServerId;
           storeSubscriptions(saved);
         }
         routingChanged = true;
@@ -2277,7 +2765,7 @@ app.whenReady().then(async () => {
     if (!routingChanged && !preferenceChanged) return publicState();
     await saveState();
     if (manualStopSince(disconnectId)) { pushState(); return publicState(); }
-    if (tunnelRunning && routingChanged) await startTunnel();
+    if (tunnelRunning && routingChanged) await startTunnel({ switchTrace });
     else {
       if (!tunnelRunning && state.killSwitch === 'always') await armGuard();
       else if (!tunnelRunning && routingChanged && state.killSwitch === 'session' && networkGuard?.active) await armGuard();
@@ -2287,12 +2775,51 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('tunnel:toggle', async () => {
     if (isTunnelActive()) {
-      log('Отключение VPN запрошено кнопкой приложения.');
+      log('Отключение VPN запрошено кнопкой приложения.', 'disconnect');
       await manualDisconnect();
     } else {
       await startTunnel();
     }
     return publicState();
+  });
+  ipcMain.handle('logs:activity', (_event, filter) => journalActivity.snapshot(filter));
+  ipcMain.handle('logs:connections', async (event) => {
+    if (event.sender !== mainWindow?.webContents || !coreProcess) return { status: 'inactive' };
+    const child = coreProcess;
+    if (state.status !== 'connected' || !child.clashApi) {
+      return { status: state.status === 'connected' ? 'unavailable' : 'inactive' };
+    }
+    if (!child.activeConnectionsRequest) {
+      child.activeConnectionsRequest = readActiveConnections(child.clashApi)
+        .then(snapshot => ({ status: 'ready', ...snapshot }), () => ({ status: 'unavailable' }))
+        .finally(() => { child.activeConnectionsRequest = undefined; });
+    }
+    const snapshot = await child.activeConnectionsRequest;
+    return coreProcess === child && state.status === 'connected' ? snapshot : { status: 'inactive' };
+  });
+  ipcMain.handle('logs:preview-route', async (event, request) => {
+    if (event.sender !== mainWindow?.webContents || state.status !== 'connected' || !coreProcess?.routePreview) {
+      return { status: 'inactive' };
+    }
+    const child = coreProcess;
+    const operationId = tunnelOperationId;
+    try {
+      const result = await previewRoute(child.routePreview, request);
+      return coreProcess === child && operationId === tunnelOperationId && state.status === 'connected'
+        ? result : { status: 'inactive' };
+    } catch (error) {
+      return error instanceof RoutePreviewInputError
+        ? { status: 'invalid', message: error.message } : { status: 'unavailable' };
+    }
+  });
+  ipcMain.handle('logs:export-activity', (_event, filter) => {
+    const activity = journalActivity.snapshot(filter);
+    const filenameTime = new Date(activity.end).toISOString().slice(0, 19).replace(/:/g, '-');
+    return saveJournalText({
+      title: 'Экспорт сводки за последние 15 минут',
+      defaultPath: `Temple-Tunnel-15min-${filenameTime}Z.txt`,
+      readText: () => formatJournalActivity(activity)
+    });
   });
   ipcMain.handle('logs:open', async () => {
     const directory = path.join(app.getPath('userData'), 'logs');
@@ -2301,15 +2828,11 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle('logs:export', async () => {
     if (!fileLog) throw new Error('Зашифрованный журнал недоступен.');
-    const result = await dialog.showSaveDialog(mainWindow, {
+    await saveJournalText({
       title: 'Экспорт очищенного журнала',
       defaultPath: `Temple-Tunnel-log-${new Date().toISOString().slice(0, 10)}.txt`,
-      filters: [{ name: 'Текстовый журнал', extensions: ['txt'] }]
+      readText: fileLog.exportText
     });
-    if (!result.canceled && result.filePath) {
-      await fsp.writeFile(result.filePath, await fileLog.exportText(), { mode: 0o600 });
-      shell.showItemInFolder(result.filePath);
-    }
   });
 
   signedUpdates = createUpdates(path.join(app.getPath('userData'),'updates'),await fsp.readFile(path.join(__dirname,'release-public.pem')),

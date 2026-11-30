@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const net = require('node:net');
-const {checkTunnelConnectivity,measureTunnelLatency} = require('../src/latency');
+const {checkTunnelConnectivity,measureTunnelLatency,probeStaggerMs,STAGGERED_PROBE_MS} = require('../src/latency');
 test('first success cancels outstanding probes without waiting',async()=>{
   let cancelled=0;
   const result=await checkTunnelConnectivity(1,3000,async(_port,_timeout,target,signal)=>{
@@ -50,4 +50,71 @@ test('parent cancellation closes all three endpoint checks',async()=>{
   }),controller.signal);
   await Promise.resolve();controller.abort();
   assert.equal((await pending).status,'cancelled');assert.equal(closed,3);
+});
+
+test('staggered probing avoids launching backup targets when primary succeeds quickly',async()=>{
+  const started=[];
+  const result=await checkTunnelConnectivity(1,3000,async(_p,_t,target)=>{
+    started.push(target.host);
+    return {status:'ok',ms:15};
+  },undefined,{staggerMs:80});
+  assert.equal(result.status,'ok');
+  assert.deepEqual(started,['1.1.1.1']);
+});
+
+test('staggered probing promotes next target immediately on fast error and cancels pending timers on abort',async()=>{
+  const started=[];
+  const result=await checkTunnelConnectivity(1,3000,async(_p,_t,target)=>{
+    started.push(target.host);
+    if(target.host==='1.1.1.1') return {status:'error',ms:null};
+    return {status:'ok',ms:20};
+  },undefined,{staggerMs:500});
+  assert.equal(result.status,'ok');
+  assert.deepEqual(started,['1.1.1.1','www.google.com']);
+
+  const controller=new AbortController();
+  const abortStarted=[];
+  const pending=checkTunnelConnectivity(1,3000,async(_p,_t,target,signal)=>{
+    abortStarted.push(target.host);
+    return new Promise(resolve=>signal.addEventListener('abort',()=>resolve({status:'cancelled'}),{once:true}));
+  },controller.signal,{staggerMs:500});
+  await Promise.resolve();controller.abort();
+  assert.equal((await pending).status,'cancelled');
+  assert.deepEqual(abortStarted,['1.1.1.1']);
+});
+
+test('probeStaggerMs enables staggered probing only for REALITY and XHTTP profiles',()=>{
+  assert.equal(probeStaggerMs({transport:'tcp',security:'reality'}),STAGGERED_PROBE_MS);
+  assert.equal(probeStaggerMs({transport:'xhttp',security:'tls'}),STAGGERED_PROBE_MS);
+  assert.equal(probeStaggerMs({transport:'ws',security:'tls'}),0);
+  assert.equal(probeStaggerMs(null),0);
+});
+
+test('the third target can answer near the end of the shared verification window', async t => {
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+  const flush = () => new Promise(resolve => setImmediate(resolve));
+  for (const [budget, spacing, responseTime] of [[3000, 400, 2000], [600, 200, 190]]) {
+    const started = [];
+    const pending = checkTunnelConnectivity(1, budget, (_port, timeout, target, signal) => {
+      started.push([target.host, timeout]);
+      return new Promise(resolve => {
+        const timer = setTimeout(
+          () => resolve(target.host === 'www.microsoft.com' ? { status: 'ok' } : { status: 'timeout' }),
+          target.host === 'www.microsoft.com' ? responseTime : timeout
+        );
+        signal.addEventListener('abort', () => clearTimeout(timer), { once: true });
+      });
+    }, undefined, { staggerMs: STAGGERED_PROBE_MS });
+
+    await flush();
+    assert.deepEqual(started, [['1.1.1.1', budget]]);
+    t.mock.timers.tick(spacing);
+    await flush();
+    assert.deepEqual(started[1], ['www.google.com', budget - spacing]);
+    t.mock.timers.tick(spacing);
+    await flush();
+    assert.deepEqual(started[2], ['www.microsoft.com', budget - 2 * spacing]);
+    t.mock.timers.tick(responseTime);
+    assert.equal((await pending).status, 'ok');
+  }
 });

@@ -6,6 +6,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const crypto = require('node:crypto');
 const { createSettingsStore } = require('../src/settings-store');
+const { isVlessPlaceholder } = require('../src/subscription');
 
 async function temporaryStore(work) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'temple-settings-'));
@@ -70,4 +71,45 @@ test('startup keeps unreadable encrypted settings and offers a valid backup', ()
   await context.loadState();
   assert.equal(vm.runInContext('settingsReadOnly',context), false);
   assert.equal(await fs.readFile(file, 'utf8'), '{}');
+}));
+
+test('settings load skips cached placeholders and retains per-subscription favorites', () => temporaryStore(async file => {
+  const source = await fs.readFile(path.join(__dirname, '../src/main.js'), 'utf8');
+  const code = source.slice(source.indexOf('function dataFile()'), source.indexOf('function subscriptionUrl()'))
+    + source.slice(source.indexOf('function storeSubscriptions('), source.indexOf('function publicState()'));
+  const subscriptions = ['primary', 'backup'].map(id => ({ id, servers: [{ id: 'one' }], selectedServerId: 'one' }));
+  subscriptions[0].servers.unshift({ id: 'placeholder', uuid: '00000000-0000-0000-0000-000000000000' });
+  subscriptions[0].source = 'https://provider.example/subscription';
+  await fs.writeFile(file, JSON.stringify({ activeSubscriptionId: 'primary', selectedServerId: 'one',
+    subscriptionsEncrypted: Buffer.from(JSON.stringify(subscriptions)).toString('base64') }));
+
+  async function load() {
+    const context = vm.createContext({
+      app: { getPath: () => path.dirname(file) }, path, Buffer, createSettingsStore, isVlessPlaceholder,
+      safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value),
+        decryptString: value => value.toString() },
+      state: { mode: 'bypass', connectionStrategy: 'auto', selectedApplications: [], bypassApplications: [] },
+      saveQueue: Promise.resolve(), subscriptionCache: undefined, connectionMemory: {}, pushState() {},
+      publicState: () => context.state,
+      normalizeRouting: value => value, normalizeDns: value => value, normalizeKillSwitch: value => value,
+      normalizeIpv6: value => value, normalizeDnsPolicy: value => value, normalizeApplicationList: value => value
+    });
+    vm.runInContext(code, context);
+    await context.loadState();
+    return context;
+  }
+
+  let client = await load();
+  assert.deepEqual(Array.from(client.servers(), server => server.id), ['one']);
+  assert.equal(client.activeSubscription().source, subscriptions[0].source);
+  await client.setServerFavorite('primary', 'one', true);
+  client = await load();
+  assert.deepEqual(Array.from(client.activeSubscription().favoriteServerIds), ['one']);
+  assert.equal(client.subscriptions()[1].favoriteServerIds, undefined);
+  assert.equal(client.state.selectedServerId, 'one');
+  assert.equal(client.state.connectionStrategy, 'auto');
+  await assert.rejects(client.setServerFavorite('backup', 'one', false), /активной подписке/);
+  await client.setServerFavorite('primary', 'one', false);
+  client = await load();
+  assert.equal(client.activeSubscription().favoriteServerIds.length, 0);
 }));

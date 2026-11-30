@@ -31,25 +31,66 @@ function guardArguments(state, corePaths, tun = '-') {
 }
 function createGuard(executable, execute = run) {
   let queue = Promise.resolve(), active = false, known = false;
-  function command(args) {
-    const pending = queue.catch(() => {}).then(async () => {
-      try { return await execute(executable, args, { windowsHide: true, timeout: 15000, maxBuffer: 16384 }); }
-      catch (error) { throw guardError(error, args[0]); }
-    });
-    queue = pending; return pending;
+  let appliedPolicy;
+  function enqueue(operation) {
+    const pending = queue.catch(() => {}).then(operation);
+    queue = pending;
+    return pending;
+  }
+  async function command(args) {
+    try { return await execute(executable, args, { windowsHide: true, timeout: 15000, maxBuffer: 16384 }); }
+    catch (error) { throw guardError(error, args[0]); }
+  }
+  function noteState(enabled) {
+    active = enabled;
+    known = true;
+    require('./bootstrap-dns').setProtectedDns(enabled);
+  }
+  function forgetPolicy() {
+    known = false;
+    appliedPolicy = undefined;
+  }
+  async function readActive() {
+    const status = (await command(['status'])).stdout.trim();
+    if (!['active', 'off'].includes(status)) throw new Error('Некорректный ответ системной защиты.');
+    return status === 'active';
   }
   return {
     get active() { return active; },
     get known() { return known; },
-    async inspect() {
+    inspect: () => enqueue(async () => {
       try {
-        const status = (await command(['status'])).stdout.trim();
-        if (!['active','off'].includes(status)) throw new Error('Некорректный ответ системной защиты.');
-        active = status === 'active'; known = true; require('./bootstrap-dns').setProtectedDns(active); return active;
-      } catch (error) { known = false; throw error; }
+        const enabled = await readActive();
+        if (!enabled) appliedPolicy = undefined;
+        noteState(enabled);
+        return enabled;
+      } catch (error) { forgetPolicy(); throw error; }
+    }),
+    async apply(state, cores, tun, { reuseExisting = false } = {}) {
+      const args = guardArguments(state, cores, tun);
+      const policy = JSON.stringify(args);
+      return enqueue(async () => {
+        if (reuseExisting && tun && tun !== '-' && known && active && appliedPolicy === policy) {
+          try {
+            if (await readActive()) return true;
+          } catch { /* Refresh the protection when its state cannot be confirmed. */ }
+          forgetPolicy();
+        }
+        try {
+          await command(args);
+          appliedPolicy = policy;
+          noteState(true);
+          return false;
+        } catch (error) { forgetPolicy(); throw error; }
+      });
     },
-    async apply(state, cores, tun) { await command(guardArguments(state,cores,tun)); active = true; known = true; require('./bootstrap-dns').setProtectedDns(true); },
-    async clear() { await command(['clear']); active = false; known = true; require('./bootstrap-dns').setProtectedDns(false); }
+    clear: () => enqueue(async () => {
+      try {
+        await command(['clear']);
+        appliedPolicy = undefined;
+        noteState(false);
+      } catch (error) { forgetPolicy(); throw error; }
+    })
   };
 }
 module.exports = { createGuard, guardArguments, applicationPaths, guardError };

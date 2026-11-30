@@ -20,9 +20,8 @@ test('IPv6 is captured and rejected before direct LAN routes when disabled', () 
 test('IPv6 tunnel mode preserves routing and VPN-only DNS precedes direct rules', () => {
   const config = buildConfig({...base,ipv6Policy:'tunnel',dnsPolicy:'vpn',mode:'bypass',applications:[{name:'Game.exe'}],customRouting:{direct:['example.com']}});
   assert.equal(config.route.rules.some(r => r.ip_version === 6 && r.action === 'reject'),false);
-  const catchAll = config.dns.rules.findIndex(r => r.server === 'dns-proxy' && !r.domain_suffix && !r.inbound);
-  assert.ok(catchAll >= 0);
-  assert.equal(config.dns.rules.slice(0,catchAll).some(r => r.domain_suffix?.includes('example.com')),false);
+  assert.equal(config.dns.final, 'dns-proxy');
+  assert.equal(config.dns.rules.some(r => r.domain_suffix?.includes('example.com')), false);
 });
 test('firewall requires absolute executable paths and keeps bypass exceptions explicit', () => {
   assert.throws(() => guardArguments({mode:'selected',selectedApplications:[{name:'Browser',path:''}]},[]),/EXE/);
@@ -41,4 +40,30 @@ test('failed firewall transaction preserves active state and serialized recovery
 });
 test('unrecognized protection policies are rejected', () => {
   for (const fn of [normalizeKillSwitch,normalizeIpv6,normalizeDnsPolicy]) assert.throws(() => fn('bogus'));
+});
+
+test('guard reuses only a confirmed policy for the same TUN and checks after queued changes', async () => {
+  const calls = [];
+  let present = true;
+  const guard = createGuard('guard', async (_exe, [action]) => {
+    calls.push(action);
+    if (action !== 'status') present = action === 'apply';
+    return { stdout: present ? 'active' : 'off' };
+  });
+  const state = { mode: 'full' };
+  const cores = ['C:\\VPN\\sing-box.exe'];
+  const reuse = { reuseExisting: true };
+  await guard.inspect();
+  assert.equal(await guard.apply(state, cores, 'first', reuse), false);
+  assert.equal(await guard.apply(state, cores, 'first', reuse), true);
+  assert.equal(await guard.apply(state, cores, 'second', reuse), false);
+  const newCore = ['C:\\VPN\\updated-sing-box.exe'];
+  assert.equal(await guard.apply(state, newCore, 'second', reuse), false);
+  present = false;
+  assert.equal(await guard.apply(state, newCore, 'second', reuse), false);
+  const clear = guard.clear();
+  const rearm = guard.apply(state, newCore, 'second', reuse);
+  await clear;
+  assert.equal(await rearm, false);
+  assert.deepEqual(calls, ['status', 'apply', 'status', 'apply', 'apply', 'status', 'apply', 'clear', 'apply']);
 });

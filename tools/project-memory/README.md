@@ -1,5 +1,7 @@
 # Project Memory
 
+Speed testing contract: [specs/speed-measurement.md](specs/speed-measurement.md).
+
 This folder stores implementation-driving project knowledge for AI agents.
 
 Use it for verified behavior, rules, and implementation contracts that should

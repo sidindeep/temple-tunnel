@@ -6,6 +6,10 @@ const path = require('node:path');
 const { spawnSync } = require('node:child_process');
 const { buildConfig } = require('../src/singbox');
 
+function matchesApplication(rule, executable) {
+  return rule.process_path_regex?.some(pattern => new RegExp(pattern.slice('(?i)'.length), 'i').test(executable));
+}
+
 const server = {
   host: 'example.com', port: 443, uuid: '11111111-1111-4111-8111-111111111111',
   flow: 'xtls-rprx-vision', security: 'reality', transport: 'tcp', serverName: 'example.org',
@@ -16,18 +20,19 @@ test('selected mode sends only listed processes to proxy', () => {
   const config = buildConfig({
     server,
     mode: 'selected',
+    dnsPolicy: 'routing',
     applications: [{ path: 'C:\\Apps\\Telegram.exe' }],
     healthPort: 23456,
     ruleSetPaths: { geoipRu: 'geoip-ru.srs', geositeRu: 'geosite-category-ru.srs' }
   });
   assert.equal(config.route.final, 'direct');
-  const rule = config.route.rules.find((item) => item.process_path?.includes('C:\\Apps\\Telegram.exe'));
-  assert.deepEqual(rule.process_path, ['C:\\Apps\\Telegram.exe']);
+  const rule = config.route.rules.find(item => matchesApplication(item, 'C:\\Apps\\Telegram.exe'));
+  assert.ok(matchesApplication(rule, 'c:\\APPS\\TELEGRAM.EXE'));
   assert.equal(rule.outbound, 'proxy');
   assert.equal(config.route.rules.find((item) => item.rule_set).outbound, 'direct');
   assert.equal(config.route.rules.find((item) => item.inbound === 'health-in').outbound, 'proxy');
   assert.equal(config.dns.final, 'dns-direct');
-  assert.equal(config.dns.rules.find((item) => item.process_path).server, 'dns-proxy');
+  assert.equal(config.dns.rules.find((item) => item.process_path_regex).server, 'dns-proxy');
   assert.equal(config.dns.rules.find((item) => item.rule_set).server, 'dns-direct');
 });
 
@@ -35,17 +40,18 @@ test('bypass mode sends listed processes direct and defaults to proxy', () => {
   const config = buildConfig({
     server,
     mode: 'bypass',
+    dnsPolicy: 'routing',
     applications: [{ path: 'C:\\Apps\\Game.exe' }],
     ruleSetPaths: { geoipRu: 'geoip-ru.srs', geositeRu: 'geosite-category-ru.srs' }
   });
   assert.equal(config.route.final, 'proxy');
-  assert.equal(config.route.rules.find((item) => item.process_path).outbound, 'direct');
+  assert.equal(config.route.rules.find((item) => item.process_path_regex).outbound, 'direct');
   assert.equal(config.dns.final, 'dns-proxy');
-  assert.equal(config.dns.rules.find((item) => item.process_path).server, 'dns-direct');
+  assert.equal(config.dns.rules.find((item) => item.process_path_regex).server, 'dns-direct');
 });
 
 test('selected mode routes shared Windows DNS through VPN without widening application traffic', () => {
-  const config = buildConfig({ server, mode: 'selected',
+  const config = buildConfig({ server, mode: 'selected', dnsPolicy: 'routing',
     applications: [{ path: 'C:\\Apps\\ChatGPT.exe' }],
     customRouting: { direct: ['example.ru'], block: ['blocked.example'] },
     ruleSetPaths: { geoipRu: 'geoip-ru.srs', geositeRu: 'geosite-category-ru.srs' } });
@@ -55,13 +61,14 @@ test('selected mode routes shared Windows DNS through VPN without widening appli
       if (item.domain_suffix && !item.domain_suffix.some(suffix =>
         domain === suffix || domain.endsWith(suffix.startsWith('.') ? suffix : `.${suffix}`))) return false;
       if (item.process_name && !item.process_name.includes(processName)) return false;
-      if (item.process_path && !item.process_path.includes(processPath)) return false;
+      if (item.process_path_regex && !matchesApplication(item, processPath)) return false;
       return true;
     });
     return rule?.action === 'reject' ? 'reject' : rule?.server || config.dns.final;
   }
   assert.equal(dnsDestination('public.example', 'svchost.exe'), 'dns-proxy');
   assert.equal(dnsDestination('public.example', 'ChatGPT.exe', 'C:\\Apps\\ChatGPT.exe'), 'dns-proxy');
+  assert.equal(dnsDestination('public.example', 'CHATGPT.EXE', 'c:\\apps\\CHATGPT.EXE'), 'dns-proxy');
   assert.equal(dnsDestination('public.example', 'other.exe'), 'dns-direct');
   assert.equal(dnsDestination('api.example.ru', 'svchost.exe'), 'dns-direct');
   assert.equal(dnsDestination('device.lan', 'svchost.exe'), 'dns-direct');
@@ -78,8 +85,7 @@ test('shared Windows DNS fallback is limited to selected mode with routing DNS p
       const config = buildConfig({ server, mode, dnsPolicy, applications: [{ processName: 'test.exe' }] });
       assert.equal(config.dns.rules.some(rule => rule.process_name?.includes('svchost.exe')),
         mode === 'selected' && dnsPolicy === 'routing');
-      if (dnsPolicy === 'vpn') assert.ok(config.dns.rules.some(rule =>
-        rule.server === 'dns-proxy' && !rule.process_name && !rule.process_path));
+      if (dnsPolicy === 'vpn') assert.equal(config.dns.final, 'dns-proxy');
     }
   }
 });
@@ -117,7 +123,7 @@ test('selected mode requires at least one application', () => {
 
 test('all modes route captured upstream DNS directly while preserving domain and application policies', () => {
   for (const mode of ['full', 'selected', 'bypass']) {
-    const config = buildConfig({ server, mode, applications: [{ processName: 'Telegram.exe' }],
+    const config = buildConfig({ server, mode, dnsPolicy: 'routing', applications: [{ processName: 'Telegram.exe' }],
       directDns: '192.0.2.53', customRouting: { direct: ['dzen.ru'] }, healthPort: 23456 });
     assert.deepEqual(config.dns.servers.find(item => item.tag === 'dns-direct'),
       { type: 'udp', tag: 'dns-direct', server: '192.0.2.53', server_port: 53 });
@@ -133,23 +139,27 @@ test('application rules use exact paths and keep name-only fallback separate', (
     mode: 'selected',
     applications: [
       { processName: 'Telegram.exe' },
-      { processName: 'telegram.EXE', path: 'C:\\Apps\\telegram.EXE' },
+      { processName: 'telegram.EXE', path: 'C:\\Apps (x64)\\telegram.EXE' },
       { processName: 'telegram.exe', path: 'C:\\Other\\telegram.exe' },
       { processName: 'TELEGRAM.EXE' }
     ]
   });
-  const nameRule = config.route.rules.find((item) => item.outbound === 'proxy' && item.process_name);
-  const pathRule = config.route.rules.find((item) => item.outbound === 'proxy' && item.process_path);
-  assert.deepEqual(nameRule.process_name, ['Telegram.exe']);
-  assert.deepEqual(pathRule.process_path, ['C:\\Apps\\telegram.EXE', 'C:\\Other\\telegram.exe']);
+  const [pathRule, nameRule] = config.route.rules.filter(item => item.outbound === 'proxy' && item.process_path_regex);
+  assert.equal(nameRule.process_path_regex.length, 1);
+  assert.equal(pathRule.process_path_regex.length, 2);
+  assert.ok(matchesApplication(pathRule, 'c:\\APPS (X64)\\TELEGRAM.exe'));
+  assert.ok(matchesApplication(pathRule, 'C:\\Other\\telegram.exe'));
+  assert.ok(!matchesApplication(pathRule, 'C:\\Unlisted\\telegram.exe'));
+  assert.ok(matchesApplication(nameRule, 'C:\\Unlisted\\TELEGRAM.EXE'));
+  assert.ok(!matchesApplication(nameRule, 'C:\\Unlisted\\ImposterTelegram.exe'));
 });
 
 test('excluded VPN sockets keep native DNS and IPv6 before generic interception', () => {
   const excluded = 'C:\\VPN\\kvpncsvc.exe';
-  const config = buildConfig({ server, mode: 'bypass', applications: [{ path: excluded }],
+  const config = buildConfig({ server, mode: 'bypass', dnsPolicy: 'routing', applications: [{ path: excluded }],
     customRouting: { proxy: ['vpn.example'] }, healthPort: 23456, tunAddress: '10.254.254.1/30' });
   const rules = config.route.rules;
-  const exception = rules.findIndex(rule => rule.process_path?.includes(excluded));
+  const exception = rules.findIndex(rule => matchesApplication(rule, excluded));
   const peer = rules.findIndex(rule => rule.ip_cidr?.includes('10.254.254.2/32') && rule.port === 53);
   assert.ok(peer < exception);
   assert.ok(exception < rules.findIndex(rule => rule.action === 'sniff'));
@@ -164,7 +174,7 @@ test('excluded VPN sockets keep native DNS and IPv6 before generic interception'
 
 test('split routing releases global DNS filters only when IPv6 is captured or fully disabled', () => {
   for (const mode of ['selected', 'bypass']) {
-    const options = { server, mode, applications: [{ processName: 'example.exe' }] };
+    const options = { server, mode, dnsPolicy: 'routing', applications: [{ processName: 'example.exe' }] };
     assert.equal(buildConfig(options).inbounds[0].strict_route, false);
     for (const components of [0x11, 0xff, 0xffffffff]) {
       const config = buildConfig({ ...options, systemIPv6Disabled: true, systemIPv6Components: components });

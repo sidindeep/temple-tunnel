@@ -14,7 +14,7 @@ function harness(results, cancel = false) {
   const context = vm.createContext({
     require(name) {
       if (name === 'electron') return { app: {disableHardwareAcceleration() {}, requestSingleInstanceLock: () => true, on() {}, whenReady: () => ({then() {}})} };
-      if (name === './latency') return {checkTunnelReadiness: async () => {
+      if (name === './latency') return {...realRequire(name), checkTunnelReadiness: async () => {
         calls++;
         if (cancel && calls === 2) vm.runInContext('tunnelOperationId++; state.status="disconnected";', context);
         return {status: results[Math.min(calls-1, results.length-1)]};

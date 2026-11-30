@@ -3,6 +3,7 @@ const fs=require('node:fs/promises'),path=require('node:path'),os=require('node:
 const {spawn}=require('node:child_process'),{once}=require('node:events'),{setTimeout:delay}=require('node:timers/promises');
 const {buildXrayGroup}=require('../src/xray'),{buildConfig}=require('../src/singbox'),{preparePool,selectOutbound}=require('../src/tunnel-pool');
 const {reserveLoopbackPort}=require('../src/loopback-port');
+const {configureClashApi}=require('../src/session-telemetry');
 async function listen(server){server.listen(0,'127.0.0.1');await once(server,'listening');return server.address().port;}
 async function port(){const s=net.createServer();const p=await listen(s);await new Promise(r=>s.close(r));return p;}
 async function healthPort() {
@@ -31,12 +32,21 @@ test('real Xray group routes each reserve independently and hot switching preser
       const tag=`peer-${m.server.id}`;
       xray.inbounds.push({tag,listen:'127.0.0.1',port:m.server.port,protocol:'vless',settings:{clients:[{id:m.server.uuid}],decryption:'none'},
         streamSettings:{network:'xhttp',security:'none',xhttpSettings:{path:'/test'}}});
-      xray.outbounds.push({tag,protocol:'freedom',settings:{redirect:`127.0.0.1:${m.endpointPort}`}});
+      // Xray blocks private destinations for VLESS by default. Allow only this fixture's echo server.
+      xray.outbounds.push({
+        tag,
+        protocol: 'freedom',
+        settings: {
+          redirect: `127.0.0.1:${m.endpointPort}`,
+          finalRules: [{ action: 'allow', network: 'tcp', ip: ['127.0.0.1/32'], port: String(m.endpointPort) }]
+        }
+      });
       xray.routing.rules.unshift({type:'field',inboundTag:[tag],outboundTag:tag});
     }
     const health=await healthPort(),apiPort=await port(),probePorts=new Map([['A',await healthPort()],['B',await healthPort()]]);
     const config=buildConfig({server:members[0].server,bridgePort:members[0].port,mode:'full',applications:[],healthPort:health});
-    const pool=preparePool(config,members[0].server,members.map(m=>m.server),apiPort,new Map(members.map(m=>[m.server.id,m.port])),probePorts);
+    const api=configureClashApi(config,apiPort);
+    const pool=preparePool(config,members[0].server,members.map(m=>m.server),api,new Map(members.map(m=>[m.server.id,m.port])),probePorts);
     config.inbounds=config.inbounds.filter(i=>i.type!=='tun');
     for(const [name,content] of [['xray',xray],['sing-box',config]]) {
       const file=path.join(directory,`${name}.json`);await fs.writeFile(file,JSON.stringify(content));

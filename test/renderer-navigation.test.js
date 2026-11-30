@@ -31,7 +31,7 @@ class Element {
   click() { if (!this.disabled) return this.listeners.click?.({ target: this }); }
 }
 
-async function fixture() {
+async function fixture(overrides = {}) {
   const html = fs.readFileSync(path.join(__dirname, '../src/renderer/index.html'), 'utf8');
   const nodes = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Element()]));
   const nav = [...html.matchAll(/class="nav[^"]*" data-page="([^"]+)"><span>(.*?)<\/span>(.*?)<\/button>/g)].map(match => {
@@ -52,6 +52,7 @@ async function fixture() {
   let changed;
   let state = {
     version: '9.8.7',
+    activeSubscriptionId: 'primary',
     status: 'disconnected', mode: 'full', applications: [], logs: [], subscriptions: [],
     servers: [
       { id: 'a', name: 'Finland', transport: 'tcp', security: 'reality', supported: true, latencyStatus: 'unmeasured' },
@@ -60,8 +61,15 @@ async function fixture() {
   };
   const temple = {
     getState: async () => state,
+    onUpdateStatus: () => {},
+    getSessionTelemetry: async () => null,
     onStateChanged: fn => { changed = fn; },
     updateSettings: async patch => { calls.push(patch); state = { ...state, ...patch }; return state; },
+    setServerFavorite: async (subscriptionId, serverId, favorite) => {
+      calls.push({ subscriptionId, serverId, favorite });
+      state = { ...state, servers: state.servers.map(server => server.id === serverId ? { ...server, favorite } : server) };
+      return state;
+    },
     toggleTunnel: async () => { calls.push('power'); return state; },
     pingServers: async () => { calls.push('ping'); return state; },
     openProcessPicker: async () => { calls.push('process-picker'); },
@@ -77,11 +85,14 @@ async function fixture() {
     },
     restoreSettingsBackup: async () => { calls.push('restore-backup'); state = { ...state, storageReadOnly:false, storageBackupAvailable:false }; return state; }
   };
+  Object.assign(temple, overrides);
   const document = {
     getElementById: id => { assert.ok(nodes.has(id), `Unknown HTML id ${id}`); return nodes.get(id); },
     querySelectorAll: selector => selector === '.nav' ? nav : selector === '[data-mode]' ? modes
       : selector === '[data-connection-tab]' ? connectionTabs : [],
-    createElement: () => new Element(), addEventListener() {}
+    createElement: () => new Element(),
+    createElementNS: namespaceURI => Object.assign(new Element(), { namespaceURI }),
+    addEventListener() {}
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/renderer/app.js'), 'utf8'), {
     document, window: { temple }, setInterval() {}, console
@@ -90,26 +101,176 @@ async function fixture() {
   return { nodes, nav, calls, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
 
-test('navigation moves management to its own page and home search preserves selection', async () => {
-  const { nodes, nav, calls } = await fixture();
+test('subscription card shows remaining quota and paste fills a masked field without submitting', async () => {
+  let clipboardReads = 0;
+  const source = 'https://example.com/sub';
+  const { nodes, update } = await fixture({
+    pasteSubscription: async () => { clipboardReads += 1; return { source, report: 'Ссылка распознана.' }; },
+    setSubscription: async () => assert.fail('Paste must not submit the form')
+  });
+  const gib = 1024 ** 3;
+  const subscription = { id: 'primary', name: 'Основная', active: true, serverCount: 2,
+    metadata: { upload: 2 * gib, download: 3 * gib, total: 8 * gib } };
+  const cardText = node => [node.textContent, ...node.children.map(cardText)].join(' ');
+  update({ subscriptions: [subscription] });
+  const list = nodes.get('subscriptionList');
+  assert.match(cardText(list), /Осталось: 3 ГиБ/);
+  const exhausted = { ...subscription, metadata: { ...subscription.metadata, total: gib } };
+  update({ subscriptions: [exhausted] });
+  assert.match(cardText(list), /Осталось: 0 ГиБ · Лимит исчерпан/);
+  await nodes.get('pasteSubscriptionButton').click();
+  assert.equal(clipboardReads, 1);
+  assert.equal(nodes.get('subscriptionUrl').value, source);
+  assert.equal(nodes.get('subscriptionUrl').classList.contains('masked-secret'), true);
+  assert.match(nodes.get('importReport').textContent, /Ссылка распознана/);
+});
+
+test('live session on Home displays values and clears them on disconnect', async () => {
+  const { nodes, nav, update } = await fixture({
+    getSessionTelemetry: async () => ({ elapsedSeconds: 3661, downloadTotal: 1024, uploadTotal: 1024,
+      downloadRate: 1024, uploadRate: 0, exit: { ip: '192.0.2.1', country: 'DE' } })
+  });
+  nav.find(button => button.dataset.page === 'home').click();
+  update({ status: 'connected' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(nodes.get('homeSession').hidden, false);
+  assert.equal(nodes.get('sessionDuration').textContent, '01:01:01');
+  assert.equal(nodes.get('sessionDownload').textContent, '1 КиБ/с');
+  assert.equal(nodes.get('sessionUpload').textContent, '0 Б/с');
+  assert.equal(nodes.get('sessionTraffic').textContent, '2 КиБ');
+  assert.match(nodes.get('sessionExit').textContent, /192\.0\.2\.1 · Германия/);
+  update({ status: 'disconnected' });
+  assert.equal(nodes.get('homeSession').hidden, true);
+  assert.equal(nodes.get('sessionExit').textContent, '—');
+});
+
+test('navigation moves management to its own page and home lists all servers', async () => {
+  const { nodes, nav, calls, update } = await fixture();
   assert.equal(nodes.get('appVersion').textContent, 'Версия 9.8.7');
   await nodes.get('homeManageButton').click();
   assert.equal(nodes.get('connectionPage').classList.contains('active'), true);
   assert.equal(nodes.get('pageTitle').textContent, 'Управление подключением');
   await nav.find(node => node.dataset.page === 'home').click();
   assert.equal(nodes.get('homePage').classList.contains('active'), true);
-  const search = nodes.get('serverSearch'); search.value = 'GERM'; search.listeners.input();
-  assert.equal(nodes.get('homeServerList').children.length, 1);
+  assert.equal(nodes.has('serverSearch'), false);
+  assert.equal(nodes.get('homeServerList').children.length, 2);
+  assert.equal(nodes.get('homeServerCount').textContent, '2');
   assert.equal(nodes.has('serverList'), false);
   assert.equal(nodes.has('powerButton'), false);
   assert.equal(calls.length, 0);
-  await nodes.get('homeServerList').children[0].click();
+  await nodes.get('homeServerList').children[1].children[1].click();
   assert.equal(calls[0].selectedServerId, 'b');
   assert.equal(nodes.get('homeServerName').textContent, 'Germany');
   assert.equal(nodes.get('selectedServerName').textContent, 'Germany');
-  search.value = 'absent'; search.listeners.input();
+  update({ servers: [] });
   assert.equal(nodes.get('homeEmptyServers').hidden, false);
-  assert.match(nodes.get('homeEmptyServers').textContent, /не найдены/);
+  assert.match(nodes.get('homeEmptyServers').textContent, /Добавьте подписку/);
+});
+
+test('home favorites reorder the list without changing the connection or speed choices', async () => {
+  const { nodes, calls, update } = await fixture();
+  update({ activeSubscriptionId: 'primary', servers: [
+    {id:'a', name:'Finland', transport:'tcp', security:'reality', supported:true, latencyStatus:'ok', latencyMs:120},
+    {id:'b', name:'Germany', transport:'tcp', security:'reality', supported:true, latencyStatus:'ok', latencyMs:20},
+    {id:'c', name:'Unknown', transport:'tcp', security:'reality', supported:true, latencyStatus:'timeout', latencyMs:null}
+  ] });
+  const list = nodes.get('homeServerList');
+  assert.deepEqual(list.children.map(row => row.dataset.serverId), ['b','a','c']);
+  assert.equal(nodes.get('speedStart').disabled, true);
+  const checkbox = list.children[0].children[0]; checkbox.checked = true; checkbox.listeners.change();
+  assert.equal(calls.length, 0);
+  assert.equal(nodes.get('speedStart').disabled, false);
+  assert.match(nodes.get('speedStart').textContent, /\(1\)/);
+  await list.children[2].children[2].click();
+  assert.deepEqual(calls, [{ subscriptionId: 'primary', serverId: 'c', favorite: true }]);
+  assert.deepEqual(list.children.map(row => row.dataset.serverId), ['c','b','a']);
+  assert.deepEqual(nodes.get('speedServerList').children.map(row => row.dataset.serverId), ['b','a','c']);
+  assert.equal(list.children[0].children[2].getAttribute('aria-pressed'), 'true');
+  assert.equal(nodes.get('homeServerName').textContent, 'Finland');
+  assert.match(nodes.get('speedStart').textContent, /\(1\)/);
+  await list.children[0].children[2].click();
+  assert.deepEqual(calls[1], { subscriptionId: 'primary', serverId: 'c', favorite: false });
+  assert.deepEqual(list.children.map(row => row.dataset.serverId), ['b','a','c']);
+  update({ activeSubscriptionId: 'other' });
+  assert.equal(nodes.get('speedStart').disabled, true);
+});
+
+test('home starts and cancels the shared speed queue without changing page or connection', async () => {
+  let finish;
+  const requests = [];
+  const { nodes, nav, calls, update } = await fixture({
+    startSpeedTest: (mode, ids) => { requests.push({mode, ids: Array.from(ids)}); return new Promise(resolve => { finish = resolve; }); },
+    cancelSpeedTest: () => { finish({status:'cancelled',results:[]}); }
+  });
+  update({activeSubscriptionId:'primary'});
+  await nav.find(node => node.dataset.page === 'home').click();
+  assert.equal(nodes.get('homeSpeedButton').disabled, true);
+  const checkbox = nodes.get('homeServerList').children[1].children[0];
+  checkbox.checked = true; checkbox.listeners.change();
+  nodes.get('homeSpeedMode').value = 'full';
+  nodes.get('homeSpeedMode').listeners.change();
+  const running = nodes.get('homeSpeedButton').click();
+  assert.deepEqual(requests, [{mode:'full',ids:['b']}]);
+  assert.equal(nodes.get('homePage').classList.contains('active'), true);
+  assert.equal(nodes.get('homeSpeedCancel').hidden, false);
+  assert.equal(nodes.get('speedCancel').hidden, false);
+  assert.equal(nodes.get('homeSpeedMode').disabled, true);
+  await nodes.get('speedStart').click();
+  assert.equal(requests.length, 1);
+  await nodes.get('homeSpeedCancel').click();
+  await running;
+  assert.match(nodes.get('homeSpeedResult').textContent, /отменена/);
+  assert.equal(nodes.get('homeSpeedResult').textContent, nodes.get('speedResult').textContent);
+  assert.equal(nodes.get('homeSpeedCancel').hidden, true);
+  assert.equal(nodes.get('homeSpeedButton').disabled, false);
+  assert.equal(nodes.get('homeSpeedMode').disabled, false);
+  assert.equal(calls.length, 0);
+});
+
+test('Google region checks reuse the marked servers and show challenge status without selecting a VPN server', async () => {
+  const requests = [];
+  let progress;
+  const { nodes, calls } = await fixture({
+    onGoogleRegionProgress: listener => { progress = listener; },
+    startGoogleRegion: async ids => {
+      requests.push(Array.from(ids));
+      progress({ subscriptionId: 'primary', serverId: 'b', index: 1, total: 1, status: 'challenge' });
+      return { status: 'complete', results: [{ status: 'challenge' }] };
+    }
+  });
+  const button = nodes.get('homeGoogleRegionButton');
+  assert.equal(button.disabled, true);
+  const checkbox = nodes.get('homeServerList').children[1].children[0];
+  checkbox.checked = true;
+  checkbox.listeners.change();
+  await button.click();
+  assert.deepEqual(requests, [['b']]);
+  assert.equal(calls.length, 0);
+  assert.match(nodes.get('homeGoogleRegionStatus').textContent, /Страна определена у 0 из 1/);
+  const row = nodes.get('homeServerList').children.find(item => item.dataset.serverId === 'b');
+  assert.ok(row.children.some(item => item.textContent === 'Google: Запрошена CAPTCHA'));
+});
+
+test('Google consent can be rechecked for one server without changing the selection', async () => {
+  let progress;
+  const requests = [];
+  const { nodes, calls } = await fixture({
+    onGoogleRegionProgress: listener => { progress = listener; },
+    startGoogleRegion: async (ids, interactiveConsent) => {
+      requests.push([Array.from(ids), interactiveConsent]);
+      const result = interactiveConsent ? { status: 'ok', country: 'Германия', countryCode: 'DE' } : { status: 'consent' };
+      progress({ subscriptionId: 'primary', serverId: 'b', index: 1, total: 1, ...result });
+      return { status: 'complete', results: [result] };
+    }
+  });
+  const row = () => nodes.get('homeServerList').children.find(item => item.dataset.serverId === 'b');
+  row().children[0].checked = true;
+  row().children[0].listeners.change();
+  await nodes.get('homeGoogleRegionButton').click();
+  await row().children.find(item => item.textContent === 'Открыть страницу согласия').click();
+  assert.deepEqual(requests, [[['b'], false], [['b'], true]]);
+  assert.equal(calls.length, 0);
+  assert.ok(row().children.some(item => item.textContent === 'Google: Германия'));
 });
 
 test('storage recovery action appears only for an unreadable store with a backup', async () => {

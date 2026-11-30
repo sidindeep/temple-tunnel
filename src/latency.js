@@ -113,7 +113,14 @@ function measureTunnelLatency(proxyPort, timeoutMs = 7000, target = { host: '1.1
   });
 }
 
-async function checkTunnelConnectivity(port, timeoutMs = 3000, probe = measureTunnelLatency, signal) {
+const STAGGERED_PROBE_MS = 400;
+
+function probeStaggerMs(server) {
+  if (!server) return 0;
+  return server.security === 'reality' || server.transport === 'xhttp' ? STAGGERED_PROBE_MS : 0;
+}
+
+async function checkTunnelConnectivity(port, timeoutMs = 3000, probe = measureTunnelLatency, signal, { staggerMs = 0 } = {}) {
   if (signal?.aborted) return { status: 'cancelled', ms: null, kind: 'tunnel' };
   const targets = [
     {host: '1.1.1.1', servername: 'cloudflare-dns.com'},
@@ -122,20 +129,35 @@ async function checkTunnelConnectivity(port, timeoutMs = 3000, probe = measureTu
   ];
   const controller = new AbortController();
   const results = new Array(targets.length);
+  // Keep at least a third of a shortened verification window for the last target.
+  const staggered = staggerMs > 0;
+  const spacing = staggered ? Math.min(staggerMs, Math.max(0, Math.floor(timeoutMs / targets.length))) : 0;
+  const deadline = staggered ? Date.now() + timeoutMs : 0;
+  let nextIndex = 0;
+  let nextTimer;
   let remaining = targets.length;
   return new Promise(resolve => {
     let finished = false;
     const finish = result => {
       if (finished) return;
       finished = true;
+      clearTimeout(nextTimer);
       signal?.removeEventListener('abort', cancel);
       controller.abort();
       resolve(result);
     };
     const cancel = () => finish({ status: 'cancelled', ms: null, kind: 'tunnel' });
     signal?.addEventListener('abort', cancel, { once: true });
-    targets.forEach((target, index) => {
-      Promise.resolve().then(() => probe(port, timeoutMs, target, controller.signal))
+    const launchNext = () => {
+      if (finished || nextIndex === targets.length) return;
+      clearTimeout(nextTimer);
+      const index = nextIndex++;
+      if (spacing > 0 && nextIndex < targets.length) nextTimer = setTimeout(launchNext, spacing);
+      Promise.resolve().then(() => {
+        const probeTimeout = staggered ? deadline - Date.now() : timeoutMs;
+        if (staggered && probeTimeout <= 0) return { status: 'timeout', ms: null, kind: 'tunnel' };
+        return probe(port, probeTimeout, targets[index], controller.signal);
+      })
         .catch(() => ({ status: 'error', ms: null, kind: 'tunnel' }))
         .then(result => {
           if (finished) return;
@@ -143,18 +165,23 @@ async function checkTunnelConnectivity(port, timeoutMs = 3000, probe = measureTu
           remaining--;
           if (result.status === 'ok' || remaining === 0) {
             finish(result.status === 'ok' ? result : results[0]);
+            return;
           }
+          // A failure from the newest attempt can advance the next target.
+          if (spacing > 0 && index === nextIndex - 1) launchNext();
         });
-    });
+    };
+    launchNext();
+    if (spacing === 0) while (nextIndex < targets.length) launchNext();
   });
 }
 
-async function checkTunnelReadiness(port, timeoutMs = 3000, signal) {
+async function checkTunnelReadiness(port, timeoutMs = 3000, signal, options) {
   const [tlsResult, dnsResult] = await Promise.all([
-    checkTunnelConnectivity(port, timeoutMs, undefined, signal),
+    checkTunnelConnectivity(port, timeoutMs, undefined, signal, options),
     require('./dns-health').checkDns(port, timeoutMs, signal)
   ]);
   return tlsResult.status !== 'ok' ? tlsResult : dnsResult.status !== 'ok' ? dnsResult : tlsResult;
 }
 
-module.exports = { measureTcpLatency, measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness };
+module.exports = { measureTcpLatency, measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness, probeStaggerMs, STAGGERED_PROBE_MS };

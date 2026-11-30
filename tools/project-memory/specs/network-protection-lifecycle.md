@@ -2,6 +2,60 @@
 
 Last verified: 2026-10-14 (source and automated checks; live coexistence pending).
 
+## Leak Test
+
+- По запросу пользователя при активном VPN клиент сравнивает обычные запросы
+  Windows с контрольными запросами через локальные входы проверки VPN. IPv4
+  и IPv6 проверяются отдельно через HTTPS к Cloudflare, системный DNS —
+  по TXT-записи Akamai. IP и DNS-адреса показываются локально.
+- Ожидаемые IP-маршруты определяет предпросмотр активной конфигурации для
+  `curl.exe`. DNS сравнивается с прокси-резолвером с учётом политики DNS.
+  Разные адреса требуют интерпретации, поскольку выходы VPN и резолвера могут
+  меняться. Отсутствие ответа само по себе не подтверждает блокировку.
+- Смена подключения отменяет проверку. Результат ограничен служебными
+  запросами и не покрывает собственный DNS браузера или других приложений.
+
+## Пакетная проверка Kill Switch
+
+- 2026-12-01: пакетная проверка отложена по решению пользователя и выведена
+  из текущего релиза. Дата возобновления не назначена.
+- Предварительная проверка с правами администратора прошла:
+  `network-guard.exe validate full -` вернул код 0 и откатил транзакцию,
+  исходное состояние WFP — `off`. Также прошли 79 целевых автотестов.
+- IPv4, IPv6 и DNS на реальных пакетах ещё не проверены. При возобновлении
+  запустить изолированный Windows-прогон, начав с GitHub Actions. Пакетный
+  сценарий описан в [руководстве](../../AGENT_RUNBOOK.md#kill-switch-packet-check).
+
+## Server switching diagnostics
+
+- The manual server-selection handler and automatic failover scheduler start
+  separate numbered traces in the existing sanitized journal. The clock is
+  monotonic per attempt. Automatic elapsed time starts at detected failure.
+- The trace distinguishes preliminary validation, the existing WFP step,
+  selector response, verified protected connectivity, and completion. It
+  records hot-path ineligibility or failure leading to a full reconnect.
+- TUN names and the locally known WFP state are diagnostic context. A Windows
+  snapshot is needed to verify adapter identity and filter replacement. The
+  trace reads existing state without issuing additional WFP or exit-IP queries.
+- Hot switching to a different prepared server can keep the existing filters
+  when the current TUN and complete effective WFP command match a successful
+  application in this process and the native helper confirms protection is
+  active. The guard checks and applies in one queue shared with inspect and
+  clear. A new TUN, changed policy, or unconfirmed state uses normal apply.
+- On the bundled sing-box 1.13.20, changing the selector can leave established
+  inbound connections attached to a member even with
+  `interrupt_exist_connections` enabled. After selector acknowledgement, read
+  its authenticated local connection snapshot and close only IDs whose chain
+  uses the selector and an old member. Apply the same cleanup after rollback.
+  Leave direct routes and the selected member's connections untouched. Bound
+  the cleanup time and report failures without restarting a healthy tunnel.
+- Editing a site exception changes the pool key and rebuilds the core with the
+  new rules. The rebuild closes the old core's sockets, so the first relevant
+  new connection is classified using the applied rule and available domain
+  metadata. Direct sockets handled by the old core can also close during this
+  rebuild.
+- Windows baseline procedure: [Agent Runbook](../../AGENT_RUNBOOK.md#server-switching-baseline-on-windows).
+
 ## Invariants
 
 - A healthy running tunnel keeps the WFP permission for its exact active TUN
@@ -52,11 +106,26 @@ Last verified: 2026-10-14 (source and automated checks; live coexistence pending
   делит mutex с обычным health monitor и игнорирует результаты после смены
   ядра, операции, сервера, топологии, ручного отключения, сна или offline.
   Изменения во время подключения не прерывают его итоговую проверку.
-- В `bypass` конечное EXE-исключение для `tun-in` стоит перед IPv6 reject,
+- При политике DNS `routing` в `bypass` конечное EXE-исключение для `tun-in` стоит перед IPv6 reject,
   sniff, hijack DNS и пользовательскими VPN/блокирующими правилами. DNS к
   собственному peer TUN остаётся локальным hijack; иной DNS исключённого EXE
   сохраняет исходное назначение. Health inbounds сохраняют маршрут proxy.
-- `strict_route` включён в `full`. В раздельных режимах он выключен, кроме
+- Windows сопоставляет пользовательские списки EXE без учёта регистра.
+  Полный путь сравнивается целиком. Старые записи только с именем
+  сравниваются с последним сегментом пути. Оба вида совпадений используют
+  `process_path_regex` и действуют и для трафика, и для DNS-правил,
+  если выбранная политика DNS использует маршрутизацию приложений.
+- Для захваченного IPv4-трафика исключение EXE в `bypass` стоит раньше
+  правил сайтов. Частный IP направляется в direct раньше пользовательских
+  правил сайта. Для публичных адресов пользовательские правила применяются
+  раньше включения приложения в `selected` и раньше выхода по умолчанию.
+- Политика DNS `vpn` используется по умолчанию, если в профиле отсутствует
+  сохранённая политика. Она включает `strict_route` во всех режимах,
+  перехватывает порт 53 до EXE-исключений и разрешает публичные имена через
+  `dns-proxy`. Локальные суффиксы сохраняют прямой DNS. Маршрут веб-трафика
+  к российским сайтам по-прежнему определяют прежние правила geosite/geoip.
+  Сохранённая политика `routing` продолжает работать.
+- При политике DNS `routing` `strict_route` включён в `full`. В раздельных режимах он выключен, кроме
   IPv4-only TUN с неизвестным DisabledComponents или возможными переходными
   IPv6-интерфейсами. Подтверждённые биты `0x11` позволяют выключить его и без
   IPv6 TUN; обычная политика блокировки IPv6 сохраняет перехват/отказ для
@@ -96,7 +165,16 @@ https://github.com/SagerNet/sing-tun/blob/v0.8.14/tun_rules.go;
 WFP strict-route: https://github.com/SagerNet/sing-tun/blob/v0.8.14/tun_windows.go;
 Xray NIC: https://github.com/XTLS/Xray-core/blob/v26.3.27/transport/internet/sockopt_windows.go.
 
+Ступенчатые HTTPS-пробы REALITY и XHTTP используют общий бюджет проверки.
+При бюджете 3000 мс и двух молчащих адресах третий стартует примерно через
+800 мс и получает около 2200 мс на ответ. При бюджете меньше 1200 мс шаг
+сокращается до трети бюджета. Подключение, переключение, восстановление,
+диагностика и фоновые проверки используют один порядок запуска. Сценарий
+с двумя молчащими адресами покрыт в `test/connectivity-race.test.js`.
+
 ## История проверок
+
+2026-11-30 (REALITY/XHTTP probe pacing & reserve backoff): для профилей с `security === 'reality'` или `transport === 'xhttp'` проверка `checkTunnelConnectivity` / `checkTunnelReadiness` (`src/latency.js`, `probeStaggerMs`) использует ступенчатый запуск целей (`400 мс`), чтобы не создавать залп из 3 одновременных хэндшейков при пробе, переключении и проверке поднятого TUN (при быстрой ошибке первой цели следующая запускается сразу; для остальных транспортов сохраняется прежний параллельный запуск). В `src/reserve-monitor.js` неуспешные резервные проверки получают увеличенный интервал повторной проверки (`FAILED_INTERVAL_MS = 120000 мс` вместо `30000 мс`). В `src/main.js` таймаут проверки поднятого TUN увеличивает паузу повтора с 250 до 500 мс, а сетевой сбой уже запущенного ядра в режиме `auto` записывается в историю/список сбойных серверов перед failover. Покрытие: `test/connectivity-race.test.js`, `test/reserve-monitor.test.js`, `test/connection-lifecycle.test.js`, `test/server-probe.test.js` (112/112 pass).
 
 0.14.9: в режиме `selected` с политикой DNS `routing` запросы, владельцем
 которых ядро определило `svchost.exe`, направляются в `dns-proxy`. Windows DNS

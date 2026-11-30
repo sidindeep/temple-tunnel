@@ -19,13 +19,13 @@ test('routing normalizes IDN and addresses, deduplicates and rejects ambiguous o
 test('custom rules precede selected applications; explicit bypass stays outside domain interception',()=>{
   for(const mode of ['full','selected','bypass']) {
     const config=buildConfig({server:{host:'192.0.2.1',port:443,uuid:'550e8400-e29b-41d4-a716-446655440000',security:'none'},
-      applications:[{processName:'test.exe'}],mode,dnsPreset:'cloudflare',
+      applications:[{processName:'test.exe'}],mode,dnsPolicy:'routing',dnsPreset:'cloudflare',
       customRouting:{proxy:['example.com'],direct:['example.net'],block:['ads.example.com','203.0.113.0/24']}});
     const custom=config.route.rules.filter(rule=>rule.domain_suffix);
     assert.deepEqual(custom.map(rule=>rule.action),['reject','route','route']);
     const dns=config.dns.rules.filter(rule=>rule.domain_suffix?.includes('example.com'))[0];
     assert.equal(dns.server,'dns-proxy');
-    const applicationIndex=config.route.rules.findIndex(rule=>rule.process_name?.includes('test.exe'));
+    const applicationIndex=config.route.rules.findIndex(rule=>rule.process_path_regex);
     if(mode==='selected')assert.ok(config.route.rules.indexOf(custom[0])<applicationIndex);
     if(mode==='bypass')assert.ok(applicationIndex>=0 && applicationIndex<config.route.rules.indexOf(custom[0]));
     assert.equal(config.dns.servers[1].detour,'proxy');assert.equal(config.dns.servers[1].type,'https');
@@ -35,7 +35,7 @@ test('custom rules precede selected applications; explicit bypass stays outside 
 });
 test('a www site exception covers its apex and DNS-to-IP routing',()=>{
   const config=buildConfig({server:{host:'192.0.2.1',port:443,uuid:'test',security:'none'},
-    applications:[],mode:'bypass',customRouting:{direct:['www.avito.ru']}});
+    applications:[],mode:'bypass',dnsPolicy:'routing',customRouting:{direct:['www.avito.ru']}});
   const directRoute=config.route.rules.find(rule=>rule.outbound==='direct' && rule.domain_suffix);
   const directDns=config.dns.rules.find(rule=>rule.server==='dns-direct' && rule.domain_suffix?.includes('avito.ru'));
   assert.deepEqual(directRoute.domain_suffix,['avito.ru','www.avito.ru']);

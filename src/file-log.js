@@ -3,6 +3,17 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 
+const CONNECTION_RESET_DIAGNOSTIC = 'Удалённая сторона сбросила отдельное соединение; это не означает отключение всего VPN.';
+const CONNECTION_REFUSED_DIAGNOSTIC = 'Соединение отклонено.';
+const CONNECTION_TIMEOUT_DIAGNOSTIC = 'Истёк тайм-аут сетевого запроса.';
+const CONNECTION_FAILURES = new Map([
+  [CONNECTION_RESET_DIAGNOSTIC, 'reset'],
+  [CONNECTION_REFUSED_DIAGNOSTIC, 'refused'],
+  [CONNECTION_TIMEOUT_DIAGNOSTIC, 'timeout']
+]);
+const CONNECTION_ROUTE_LABELS = { direct: 'напрямую', vpn: 'через VPN' };
+const MAX_TRACKED_CONNECTIONS = 16384;
+
 function sanitizeLog(message) {
   return String(message)
     .replace(/\x1b\[[0-9;]*m/g, '')
@@ -104,6 +115,69 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
   };
 }
 
+// Keep only the executable basename and route for each connection, scoped to one core process.
+function readSingBoxConnection(connections, message) {
+  const line = message.replace(/\x1b\[[0-9;]*m/g, '');
+  const match = /^(?:[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} )?(TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\s+\[(\d{1,10}) [^\s\]]+\] ([^:\s]+): (.*)$/.exec(line);
+  if (!match) return /^(?:[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} )?(?:TRACE|DEBUG)\s/.test(line) ? null : undefined;
+  const [, severity, id, component, detail] = match;
+  const started = severity === 'INFO' && component.startsWith('inbound/')
+    && /^inbound (?:packet |redirect )?connection from /.test(detail);
+  if (started) {
+    connections.delete(id);
+  }
+
+  let application;
+  if (severity === 'INFO' && component === 'router' && detail.startsWith('found process path: ')) {
+    const executable = detail.slice('found process path: '.length).split(/, user(?: id)?: /, 1)[0];
+    const basename = path.win32.basename(executable);
+    // Reject extra dots and address punctuation as well as control characters.
+    if (path.win32.isAbsolute(executable) && /^[\p{L}\p{M}\p{N} _()+-]{1,120}\.exe$/iu.test(basename)) {
+      application = basename;
+    }
+  }
+
+  const dialFailure = component === 'connection'
+    && /^(?:open (?:packet )?connection to \S+ |listen packet connection using +)using (outbound\/[^\s:]+): /.exec(detail);
+  const outbound = severity === 'INFO' && /^outbound (?:packet )?connection(?: to |$)/.test(detail)
+    ? component : dialFailure?.[1];
+  let route;
+  if (outbound === 'outbound/direct[direct]') route = 'direct';
+  if (/^outbound\/(?:vless|hysteria2|socks)\[(?:proxy|node-[a-f0-9]{24})\]$/.test(outbound || '')
+    || outbound === 'outbound/selector[proxy]') route = 'vpn';
+
+  const fromTunnel = started && component === 'inbound/tun[tun-in]';
+  if (fromTunnel || application || route) {
+    const metadata = connections.get(id) || {};
+    if (fromTunnel) {
+      metadata.fromTunnel = true;
+      metadata.protocol = detail.startsWith('inbound packet ') ? 'udp'
+        : detail.startsWith('inbound connection ') ? 'tcp' : '';
+    }
+    if (application) metadata.application = application;
+    if (route) metadata.route = route;
+    connections.delete(id);
+    connections.set(id, metadata);
+    if (connections.size > MAX_TRACKED_CONNECTIONS) connections.delete(connections.keys().next().value);
+  }
+  const metadata = connections.get(id);
+  const reject = severity === 'DEBUG' && component === 'router' && metadata?.fromTunnel && !metadata.blocked
+    && /^match\[(\d+)\](?: .*)? => reject(?:\([a-z]+\))?$/.exec(detail);
+  if (reject) {
+    metadata.blocked = true;
+    const reason = /\bip_version=6\b/.test(detail) ? 'ipv6' : 'rule';
+    const rule = reason === 'ipv6' ? 'ipv6' : /\bdomain_suffix[=\[]/.test(detail) ? 'site'
+      : /\bip_cidr[=\[]/.test(detail) ? 'address' : 'unknown';
+    return { block: { application: metadata.application || '', protocol: metadata.protocol, reason,
+      rule, ruleNumber: Number(reject[1]) + 1 } };
+  }
+  if (severity === 'INFO' || severity === 'DEBUG' || severity === 'TRACE') return null;
+  const isTrafficError = component === 'connection' || component === 'router'
+    || component === 'inbound/tun[tun-in]' || component.startsWith('outbound/');
+  return { id, severity, application: metadata?.application, route: metadata?.route,
+    traffic: metadata?.fromTunnel && isTrafficError ? metadata : undefined };
+}
+
 // Persist categories only; never pass raw core output or configuration into the journal.
 function isLocalCoreFailure(message) {
   const text = String(message);
@@ -146,9 +220,9 @@ function coreDiagnostic(message) {
     return `Ошибка создания или запуска локального VPN-интерфейса. Этап: ${phase}; причина: ${cause}${code ? `; системный код: ${code[1]}` : ''}.`;
   }
   if (/operation not permitted|access is denied/.test(text)) return 'Сетевая операция отклонена; это не подтверждает ошибку запуска VPN-интерфейса.';
-  if (/timeout|timed out|deadline exceeded/.test(text)) return 'Истёк тайм-аут сетевого запроса.';
-  if (/connection refused|actively refused/.test(text)) return 'Соединение отклонено.';
-  if (/connection reset|forcibly closed|wsarecv/.test(text)) return 'Удалённая сторона сбросила отдельное соединение; это не означает отключение всего VPN.';
+  if (/timeout|timed out|deadline exceeded/.test(text)) return CONNECTION_TIMEOUT_DIAGNOSTIC;
+  if (/connection refused|actively refused/.test(text)) return CONNECTION_REFUSED_DIAGNOSTIC;
+  if (/connection reset|forcibly closed|wsarecv/.test(text)) return CONNECTION_RESET_DIAGNOSTIC;
   if (/network is unreachable|network unreachable|no route to host|host is unreachable|unreachable network/.test(text)) return 'Нет сетевого маршрута до адреса назначения.';
   if (/no such host|name resolution|server misbehaving|nxdomain|dns.*(?:failed|error)/.test(text)) return 'Ошибка DNS: не удалось получить адрес сайта или сервера.';
   if (/context canceled|context cancelled|operation was canceled|operation canceled/.test(text)) return 'Сетевой запрос отменён приложением или при переключении соединения.';
@@ -190,4 +264,7 @@ function attachCoreLogReader(stream, onLine) {
   stream.on('data', chunk => consume(decoder.write(chunk)));
   stream.on('end', () => consume(decoder.end(), true));
 }
-module.exports = { createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader };
+module.exports = {
+  createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader,
+  readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS
+};

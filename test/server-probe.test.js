@@ -44,7 +44,10 @@ test('cancellation waits for slow Windows process exit instead of reporting a st
   let exitReported = false;
   const result = await probeHysteria({host:'192.0.2.1',transport:'tcp',security:'none',uuid:'test',port:443}, 'unused', null, {
     signal: controller.signal,
-    spawnProcess() {
+    upstreamInterface: 'fixture-physical-interface',
+    spawnProcess(_exe, args) {
+      const config = JSON.parse(require('node:fs').readFileSync(args[args.length - 1]));
+      assert.equal(config.outbounds.find(item => item.tag === 'proxy').bind_interface, 'fixture-physical-interface');
       const child = new EventEmitter();
       child.stdout = new PassThrough(); child.stderr = new PassThrough();
       let stopping = false;
