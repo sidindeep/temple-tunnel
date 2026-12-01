@@ -220,7 +220,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
     const success = result => ({ version: VERSION, ok: true, result });
     if (request.command === 'status') return success(status());
     if (request.command === 'update-ready') {
-      if (busy || tunnel.isTunnelActive() || state.status !== 'disconnected' || state.killSwitch === 'always'
+      if (busy || tunnel.isTunnelActive() || !['disconnected', 'error'].includes(state.status) || state.killSwitch === 'always'
         || tunnel.recovering() || guardUnavailable) return success(false);
       try {
         const guard = await tunnel.inspectGuard();

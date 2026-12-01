@@ -5,7 +5,7 @@ const { detectWindowsIPv6 } = require('../src/windows-ipv6');
 test('Windows DWORD masks distinguish native IPv6 disable from transition tunnels and IPv4 preference', async () => {
   for (const [components, disabled] of [[0, false], [1, false], [32, false], [16, true], [17, true], [255, true], [4294967295, true]]) {
     const result = await detectWindowsIPv6({ platform: 'win32', execute: async (exe, args, options) => {
-      assert.equal(exe, 'powershell.exe');
+      assert.match(exe, /^[a-z]:\\.*\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
       assert.ok(args.includes('-NonInteractive'));
       assert.equal(options.windowsHide, true);
       assert.equal(options.timeout, 5000);

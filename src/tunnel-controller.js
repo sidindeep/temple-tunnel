@@ -1134,6 +1134,7 @@ function createTunnelController(state, host) {
       const requestedServerId = server.id;
       const directDns = await detectWindowsDirectDns();
       assertTunnelOperation(operationId, automatic);
+      stage(`Исходный DNS: ${directDns.source === 'windows-interface' ? 'настройки Windows' : 'резервный резолвер'}; привязка к физическому интерфейсу: ${directDns.interfaceName ? 'да' : 'нет'}.`);
       const candidates = state.connectionStrategy === 'manual' ? [server]
         : rankCandidates(host.servers().filter(item => isSupportedTransport(item.transport)), {
           selectedId: server.id, lastSuccessfulId: memory.lastSuccessfulId,

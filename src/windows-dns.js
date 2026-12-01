@@ -1,6 +1,7 @@
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
 const { isIP } = require('node:net');
+const { powershell } = require('./windows-system-tools');
 const run = promisify(execFile);
 
 function directInterfaces(rows) {
@@ -32,7 +33,7 @@ async function detectWindowsDirectDns({ platform = process.platform, execute = r
       + "metric=([int]$route.RouteMetric+[int]$nic.InterfaceMetric); servers=@($dns.ServerAddresses)} }); "
       + "ConvertTo-Json -InputObject $rows -Compress -Depth 4";
     try {
-      const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+      const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
         { windowsHide: true, timeout: 5000, maxBuffer: 32768 });
       const rows = JSON.parse(String(stdout).trim());
       const physical = directInterfaces(rows).find(row => row.physical === true);

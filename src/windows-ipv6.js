@@ -1,5 +1,6 @@
 const { execFile } = require('node:child_process');
 const { promisify } = require('node:util');
+const { powershell } = require('./windows-system-tools');
 const run = promisify(execFile);
 
 // DisabledComponents bit 4 disables native IPv6 interfaces, including Wintun.
@@ -14,7 +15,7 @@ async function detectWindowsIPv6({ platform = process.platform, execute = run } 
     + "{ [BitConverter]::ToUInt32([BitConverter]::GetBytes([int]$value),0).ToString([Globalization.CultureInfo]::InvariantCulture) } "
     + "else { throw 'Unexpected registry type' }";
   try {
-    const { stdout } = await execute('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', script],
+    const { stdout } = await execute(powershell, ['-NoProfile', '-NonInteractive', '-Command', script],
       { windowsHide: true, timeout: 5000, maxBuffer: 1024 });
     const text = String(stdout).trim();
     if (!/^\d{1,10}$/.test(text)) throw new Error('Invalid registry result');

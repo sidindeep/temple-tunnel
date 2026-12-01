@@ -126,4 +126,31 @@ test('Preview update requires an idle service and a fresh read-only protection c
   ready = true;
   await session.withIdleServiceForUpdate(installer);
   assert.deepEqual(commands, ['status', 'update-ready', 'installer']);
+  commands.length = 0;
+  state = { ...state, status: 'error' };
+  await session.withIdleServiceForUpdate(installer);
+  assert.deepEqual(commands, ['status', 'update-ready', 'installer']);
+});
+
+test('the next server can be selected after a failed connection and stays selected after polling', async () => {
+  const selected = 'b'.repeat(24);
+  const profiles = [profile(initialServer), profile(selected)];
+  const state = { selectedServerId: initialServer, status: 'error' };
+  let actual = { status: 'error', failure: 'NETWORK_FAILED', guardKnown: true, guardActive: false, serverId: initialServer };
+  let connection;
+  const commands = [];
+  const session = createDesktopServiceSession(async (command, input) => {
+    commands.push(command);
+    if (command === 'connect') {
+      connection = input.serverId;
+      actual = { ...actual, status: 'connected', serverId: connection };
+    }
+    return { ok: true, result: actual };
+  }, { getState: () => state, getServers: () => profiles, pushState() {} });
+  await session.switchServer(selected, () => { state.selectedServerId = selected; });
+  await session.refresh();
+  assert.equal(state.selectedServerId, selected);
+  await session.toggle();
+  assert.equal(connection, selected);
+  assert.deepEqual(commands, ['status', 'status', 'status', 'connect']);
 });

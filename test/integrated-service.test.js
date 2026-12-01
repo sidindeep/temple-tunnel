@@ -3,14 +3,13 @@ const assert = require('node:assert/strict');
 const path = require('node:path');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const { name, version, build } = require('../package.json');
+const { name, build } = require('../package.json');
 const integrated = require('../build/integrated-service.cjs');
 const manifest = require('../build/integrated-service-install.json');
 const preview = require('../build/service-install.json');
 
 test('the in-place upgrade retains Temple Tunnel identity and can supply its own service', () => {
   assert.equal(name, 'temple-tunnel');
-  assert.equal(version, '0.14.17');
   assert.equal(integrated.appId, build.appId);
   assert.equal(integrated.productName, build.productName);
   assert.equal(integrated.artifactName, build.artifactName);

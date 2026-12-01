@@ -6,6 +6,10 @@ const SETTINGS_FIELDS = ['mode', 'connectionStrategy', 'russianSitesViaVpn', 'cu
   'killSwitch', 'ipv6Policy', 'dnsPolicy', 'selectedApplications', 'bypassApplications'];
 const SESSION_COMMANDS = new Set(['status', 'connect', 'configure', 'switch', 'disconnect']);
 
+function canSelectWithoutSwitch(snapshot) {
+  return snapshot.status === 'disconnected' || (snapshot.status === 'error' && !snapshot.recovering);
+}
+
 function createDesktopServiceSession(request, { getState, getServers, pushState, notify = () => {} }) {
   const failureText = {
     GUARD_FOREIGN: 'Kill Switch принадлежит другому экземпляру Temple Tunnel.',
@@ -35,7 +39,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     state.error = snapshot.status === 'error'
       ? failureText[snapshot.failure] || 'Служба Temple Tunnel не смогла подключиться к серверу VPN.'
       : '';
-    if (snapshot.serverId && snapshot.status !== 'disconnected') state.selectedServerId = snapshot.serverId;
+    if (snapshot.serverId && !canSelectWithoutSwitch(snapshot)) state.selectedServerId = snapshot.serverId;
     if (changed) pushState();
   }
 
@@ -90,7 +94,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
   function withIdleServiceForUpdate(action) {
     return exclusive(async snapshot => {
       if (snapshot.busy || !snapshot.guardKnown || snapshot.guardActive || snapshot.killSwitch === 'always'
-        || snapshot.status !== 'disconnected' || snapshot.recovering) {
+        || !canSelectWithoutSwitch(snapshot) || snapshot.recovering) {
         throw new Error('Перед установкой обновления отключите VPN и Kill Switch в Temple Tunnel.');
       }
       if (!await send('update-ready')) {
@@ -216,7 +220,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
         const switched = await send('switch', { serverId, server });
         apply(switched);
         if (switched.serverId !== serverId) throw new Error('Служба сохранила предыдущий сервер.');
-      } else if (snapshot.status !== 'disconnected') {
+      } else if (!canSelectWithoutSwitch(snapshot)) {
         throw new Error('Дождитесь подключения к VPN.');
       }
       return saveSelection();
