@@ -40,6 +40,12 @@ namespace TempleTunnel {
 
         public static int Main(string[] args) {
             try {
+                if (args.Length == 1 && args[0] == "current-user-sid") {
+                    using (var identity = WindowsIdentity.GetCurrent()) {
+                        Console.WriteLine(identity.User.Value);
+                    }
+                    return 0;
+                }
                 if (args.Length == 1 && (args[0] == "protect-session" || args[0] == "unprotect-session")) {
                     var entropy = Utf8.GetBytes("Temple Tunnel service session v1");
                     byte[] input = Convert.FromBase64String(Utf8.GetString(ReadFrame(Console.OpenStandardInput(), MaxFrame * 2)));

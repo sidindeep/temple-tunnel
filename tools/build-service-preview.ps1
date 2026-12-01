@@ -1,3 +1,4 @@
+param([switch]$Integrated)
 $ErrorActionPreference = 'Stop'
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $stage = Join-Path $root 'artifacts/windows-service'
@@ -28,7 +29,8 @@ Copy-Item -LiteralPath (Join-Path $root 'package.json') -Destination $workerStag
 
 Push-Location $root
 try {
-    & (Join-Path $root 'node_modules/.bin/electron-builder.cmd') --config build/service-preview.cjs --win nsis --x64
+    $config = if ($Integrated) { 'build/integrated-service.cjs' } else { 'build/service-preview.cjs' }
+    & (Join-Path $root 'node_modules/.bin/electron-builder.cmd') --config $config --win nsis --x64
     if ($LASTEXITCODE -ne 0) { throw "Service Preview packaging failed ($LASTEXITCODE)." }
 } finally {
     Pop-Location

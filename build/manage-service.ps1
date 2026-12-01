@@ -1,29 +1,40 @@
 param(
-    [Parameter(Mandatory)][ValidateSet('Install','Remove')][string]$Action,
-    [Parameter(Mandatory)][string]$InstallDirectory
+    [Parameter(Mandatory)][ValidateSet('Prepare','Install','Remove')][string]$Action,
+    [Parameter(Mandatory)][string]$InstallDirectory,
+    [switch]$Integrated
 )
 
 $ErrorActionPreference = 'Stop'
-$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'service-install.json') -Raw | ConvertFrom-Json
+$manifestName = if ($Integrated) { 'integrated-service-install.json' } else { 'service-install.json' }
+$manifest = Get-Content -LiteralPath (Join-Path $PSScriptRoot $manifestName) -Raw | ConvertFrom-Json
 $name = [string]$manifest.name
 $productName = [string]$manifest.productName
 $programFiles = if ($env:ProgramW6432) { $env:ProgramW6432 } else { [Environment]::GetFolderPath([Environment+SpecialFolder]::ProgramFiles) }
 $root = [IO.Path]::GetFullPath($InstallDirectory).TrimEnd('\')
-$expectedRoot = Join-Path $programFiles $productName
+$expectedRoot = Join-Path $programFiles $(if ($Integrated) { 'Temple Tunnel Service Runtime' } else { 'Temple Tunnel Service Preview' })
 $payload = Join-Path $root 'resources/service'
 $hostExe = Join-Path $payload 'TempleTunnelService.exe'
 $guard = Join-Path $payload 'bin/network-guard.exe'
 $ownerFile = Join-Path $payload 'runtime/guard-owner'
 $sc = Join-Path ([Environment]::SystemDirectory) 'sc.exe'
+$enabledMarker = Join-Path $root 'service-enabled'
 
 function Assert-FixedLocation {
-    if ($name -notmatch '^TempleTunnelService-[a-f0-9]{12}$' -or
-        $productName -ne 'Temple Tunnel Service Preview' -or $root -ne $expectedRoot) {
-        throw 'Service Preview must use its dedicated Program Files directory.'
+    $valid = if ($Integrated) {
+        $name -eq 'TempleTunnelService-64d1a2e8b917' -and $productName -eq 'Temple Tunnel' -and
+        $manifest.runtimeDirectory -eq 'Temple Tunnel Service Runtime'
+    } else {
+        $name -eq 'TempleTunnelService-6f29a4c3801e' -and $productName -eq 'Temple Tunnel Service Preview' -and $Action -ne 'Prepare'
+    }
+    if (!$valid -or $root -ne $expectedRoot) {
+        throw 'Temple Tunnel service must use its dedicated Program Files directory.'
     }
     foreach ($directory in @($root, (Join-Path $root 'resources'), $payload)) {
-        $item = Get-Item -LiteralPath $directory -Force
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Service Preview found a redirected installation path.' }
+        $item = Get-Item -LiteralPath $directory -Force -ErrorAction SilentlyContinue
+        if (!$item -and $Integrated -and $Action -eq 'Prepare') { continue }
+        if (!$item -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'Temple Tunnel service found a missing or redirected installation path.'
+        }
     }
 }
 
@@ -119,8 +130,15 @@ function Remove-PreviewService {
 
 try {
     Assert-FixedLocation
-    if ($Action -eq 'Remove') {
+    if ($Action -eq 'Prepare') {
+        New-Item -ItemType Directory -Path $payload -Force | Out-Null
+        Assert-FixedLocation
+        if (Get-RegisteredService) { Remove-PreviewService }
+        if (Test-Path -LiteralPath $enabledMarker) { Remove-Item -LiteralPath $enabledMarker -Force }
+        Secure-Payload
+    } elseif ($Action -eq 'Remove') {
         Remove-PreviewService
+        if ($Integrated -and (Test-Path -LiteralPath $enabledMarker)) { Remove-Item -LiteralPath $enabledMarker -Force }
     } else {
         if (Get-RegisteredService) { throw 'The previous Service Preview must be removed before its files are replaced.' }
         $status = & $guard status
@@ -136,6 +154,10 @@ try {
             Invoke-ServiceControl failureflag $name '1'
             Start-Service -Name $name
             (Get-Service -Name $name).WaitForStatus('Running', [TimeSpan]::FromSeconds(15))
+            if ($Integrated) {
+                @{ service = $name; owner = $sid } | ConvertTo-Json -Compress |
+                    Set-Content -LiteralPath $enabledMarker -Encoding ascii
+            }
         } catch {
             Remove-PreviewService
             throw

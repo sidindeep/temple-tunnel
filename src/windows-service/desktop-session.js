@@ -91,7 +91,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     return exclusive(async snapshot => {
       if (snapshot.busy || !snapshot.guardKnown || snapshot.guardActive || snapshot.killSwitch === 'always'
         || snapshot.status !== 'disconnected' || snapshot.recovering) {
-        throw new Error('Перед установкой обновления отключите VPN и Kill Switch в Service Preview.');
+        throw new Error('Перед установкой обновления отключите VPN и Kill Switch в Temple Tunnel.');
       }
       if (!await send('update-ready')) {
         throw new Error('Установка недоступна, пока Windows видит активный TUN или системную защиту Temple Tunnel.');

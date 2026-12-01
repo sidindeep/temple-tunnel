@@ -17,7 +17,7 @@ let googleRegionRetryAt = 0;
 const fsp = require('node:fs/promises');
 const crypto = require('node:crypto');
 const path = require('node:path');
-const { execFile, spawn } = require('node:child_process');
+const { execFile, execFileSync, spawn } = require('node:child_process');
 const { performance } = require('node:perf_hooks');
 const { downloadSubscription, isSupportedTransport, isVlessPlaceholder } = require('./subscription');
 const { probeServer } = require('./server-probe');
@@ -81,20 +81,20 @@ async function launchSignedInstaller(generation, confirmedOnlineVersion) {
   if (confirmedOnlineVersion) validateReleaseExpiry(fresh.manifest.expiresAt);
   else if (!await confirmApplicationUpdate(fresh.manifest.version,
     'Подпись и файлы проверены. Приложение закроется, откроется установщик.')) return 'Отменено.';
-  if (installedService) {
+  if (installedService || integratedService) {
     return serviceSession.withIdleServiceForUpdate(async () => {
       const verified = await signedUpdates.readGeneration(fresh.id);
       if (confirmedOnlineVersion) validateReleaseExpiry(verified.manifest.expiresAt);
       await signedUpdates.recordPreviewInstall(verified);
       try {
         const error = await shell.openPath(path.join(verified.directory, 'setup.exe'));
-        if (error) throw new Error('Windows не открыла установщик Service Preview.');
+        if (error) throw new Error('Windows не открыла установщик Temple Tunnel.');
       } catch (error) {
         await signedUpdates.clearPreviewInstall(verified);
         throw error;
       }
       app.quit();
-      return 'Установщик Service Preview запущен.';
+      return 'Установщик Temple Tunnel запущен.';
     });
   }
   await tunnel.manualDisconnect();
@@ -208,16 +208,34 @@ const tunnel = createTunnelController(state, {
 const installedService = process.platform === 'win32' && app.isPackaged
   && require('node:fs').existsSync(path.join(process.resourcesPath, 'bin', 'service-install.json'))
   ? require(path.join(process.resourcesPath, 'bin', 'service-install.json')) : undefined;
-const serviceMode = process.platform === 'win32' && (installedService || process.argv.includes('--windows-service'));
+const integratedService = !installedService && process.platform === 'win32' && app.isPackaged
+  ? readIntegratedService() : undefined;
+const serviceMode = process.platform === 'win32' && (installedService || integratedService || process.argv.includes('--windows-service'));
 const serviceSession = serviceMode ? createDesktopServiceSession(createServiceClient(
   app.isPackaged ? path.join(process.resourcesPath, 'bin', 'TempleTunnelService.exe')
     : path.join(__dirname, '..', 'artifacts', 'windows-service', 'TempleTunnelService.exe'),
-  installedService?.name || process.argv.find(argument => argument.startsWith('--windows-service-name='))?.split('=')[1]
+  installedService?.name || integratedService?.name || process.argv.find(argument => argument.startsWith('--windows-service-name='))?.split('=')[1]
 ), { getState: () => state, getServers: () => servers(), pushState: () => pushState(), notify: showConnectionNotice }) : undefined;
 let serviceStatusTimer;
 
+function readIntegratedService() {
+  const fs = require('node:fs');
+  try {
+    const manifest = require(path.join(process.resourcesPath, 'bin', 'integrated-service-install.json'));
+    const programFiles = process.env.ProgramW6432 || process.env.ProgramFiles;
+    if (!programFiles || manifest.runtimeDirectory !== 'Temple Tunnel Service Runtime'
+      || manifest.name !== 'TempleTunnelService-64d1a2e8b917') return undefined;
+    const marker = path.join(programFiles, manifest.runtimeDirectory, 'service-enabled');
+    const selection = JSON.parse(fs.readFileSync(marker, 'utf8'));
+    if (selection.service !== manifest.name || !/^S-1-5-21-(?:\d+-){3}\d+$/.test(selection.owner)) return undefined;
+    const helper = path.join(process.resourcesPath, 'bin', 'TempleTunnelService.exe');
+    const sid = execFileSync(helper, ['current-user-sid'], { encoding: 'utf8', windowsHide: true, timeout: 5000 }).trim();
+    return sid === selection.owner ? manifest : undefined;
+  } catch { return undefined; }
+}
+
 function requirePackagedUpdateMode() {
-  if (serviceSession && !installedService) throw new Error('Для обновления службы запустите установленный Service Preview.');
+  if (serviceSession && !installedService && !integratedService) throw new Error('Для обновления службы запустите установленный Temple Tunnel.');
 }
 
 function editTunnelConfiguration(handler, allowProcessPicker = false) {
@@ -1192,8 +1210,8 @@ app.whenReady().then(async () => {
       if (offer.status === 'current') return 'Новых версий нет.';
       const size = (offer.size / 1048576).toLocaleString('ru-RU', { maximumFractionDigits: 1 });
       const detail = `Подпись релиза проверена. Клиент скачает ${size} МиБ, проверит файл и откроет установщик.`;
-      if (!await confirmApplicationUpdate(offer.version, installedService
-        ? `${detail} Перед установкой отключите VPN и Kill Switch в Service Preview.` : detail,
+      if (!await confirmApplicationUpdate(offer.version, serviceSession
+        ? `${detail} Перед установкой отключите VPN и Kill Switch в Temple Tunnel.` : detail,
         'Скачать и установить')) return 'Отменено.';
       event.sender.send('update:status', 'Скачиваем и проверяем установщик…');
       const generation = await signedUpdates.stageOnline(offer, releaseChannel);
@@ -1210,6 +1228,7 @@ app.whenReady().then(async () => {
       if (selected.canceled) return 'Отменено.';
       const generation = await signedUpdates.stage(selected.filePaths[0]);
       if (generation.manifest.kind === 'app') return await launchSignedInstaller(generation);
+      if (serviceSession) throw new Error('В режиме службы ядра обновляются вместе с приложением.');
       return await activateCoreUpdate(generation);
     } finally { updateBusy = false; }
   });
@@ -1219,9 +1238,9 @@ app.whenReady().then(async () => {
     if (updateBusy) throw new Error('Дождитесь завершения текущего обновления.');
     updateBusy = true;
     try {
-      if (installedService) {
+      if (serviceSession) {
         const previous = await signedUpdates.previous('app');
-        if (!previous) throw new Error('Предыдущий подписанный установщик Service Preview ещё не сохранён.');
+        if (!previous) throw new Error('Предыдущий подписанный установщик приложения ещё не сохранён.');
         return await launchSignedInstaller(previous);
       }
       const selected = await dialog.showMessageBox(mainWindow,{type:'question',message:'Какое обновление откатить?',buttons:['Ядра VPN','Приложение','Отмена'],defaultId:2,cancelId:2});
@@ -1502,8 +1521,8 @@ app.whenReady().then(async () => {
   signedUpdates = createUpdates(path.join(app.getPath('userData'),'updates'),await fsp.readFile(path.join(__dirname,'release-public.pem')),
     require('../package.json').version, { preview: Boolean(installedService) });
   try {
-    if (installedService) await signedUpdates.reconcilePreviewInstall();
-    else updatedCores = await signedUpdates.current('cores');
+    await signedUpdates.reconcilePreviewInstall();
+    if (!serviceSession) updatedCores = await signedUpdates.current('cores');
   }
   catch { state.warning = 'Сохранённое обновление не прошло проверку. Используются ядра из установщика.'; }
   const guardExecutable = app.isPackaged ? path.join(process.resourcesPath, 'bin', 'network-guard.exe')
