@@ -24,7 +24,7 @@ const { probeServer } = require('./server-probe');
 const { detectWindowsDirectDns } = require('./windows-dns');
 const { createConnectionNotices } = require('./connection-notices');
 const {
-  createFileLog, sanitizeLog
+  createFileLog, sanitizeLog, RECENT_LOG_LIMIT
 } = require('./file-log');
 const { createJournalActivity, formatJournalActivity } = require('./journal-activity');
 const journalActivity = createJournalActivity();
@@ -669,7 +669,8 @@ function publicState() {
     storageBackupAvailable: settingsBackupAvailable,
     recovering: (serviceSession || tunnel).recovering(),
     retryAt: (serviceSession || tunnel).retryAt(),
-    logs: state.logs.slice(-120)
+    serviceMode: Boolean(serviceSession),
+    logs: state.logs.slice(-RECENT_LOG_LIMIT).map(formatLogEntry)
   };
 }
 
@@ -686,12 +687,16 @@ function scheduleLogPush() {
   logPushTimer.unref?.();
 }
 
+function formatLogEntry({ time, message }) {
+  return `${new Date(time).toLocaleTimeString('ru-RU')}  ${message}`;
+}
+
 function log(message, vpnEvent) {
   const clean = sanitizeLog(message);
   if (!clean) return;
   if (vpnEvent) journalActivity.recordVpn(vpnEvent);
   fileLog?.write(clean);
-  state.logs.push(`${new Date().toLocaleTimeString('ru-RU')}  ${clean}`);
+  state.logs.push({ time: new Date().toISOString(), message: clean });
   if (state.logs.length > 300) state.logs.splice(0, state.logs.length - 300);
   scheduleLogPush();
 }
@@ -1086,7 +1091,7 @@ app.whenReady().then(async () => {
     protect: value => safeStorage.encryptString(value),
     unprotect: value => safeStorage.decryptString(value),
     onError: () => {
-      state.logs.push('Не удалось сохранить журнал на диск.');
+      state.logs.push({ time: new Date().toISOString(), message: 'Не удалось сохранить журнал на диск.' });
       scheduleLogPush();
     }
   });
@@ -1535,6 +1540,18 @@ app.whenReady().then(async () => {
     return publicState();
   });
   ipcMain.handle('logs:activity', (_event, filter) => readJournalActivity(filter));
+  ipcMain.handle('logs:recent', async (event) => {
+    if (event.sender !== mainWindow?.webContents || !serviceSession) return [];
+    try {
+      const entries = await serviceSession.recentLog();
+      return [...entries, ...state.logs.slice(-RECENT_LOG_LIMIT)]
+        .sort((left, right) => left.time.localeCompare(right.time))
+        .slice(-RECENT_LOG_LIMIT)
+        .map(formatLogEntry);
+    } catch {
+      return [...state.logs.slice(-RECENT_LOG_LIMIT).map(formatLogEntry), 'Журнал службы сейчас недоступен.'];
+    }
+  });
   ipcMain.handle('logs:connections', async (event) => {
     if (event.sender !== mainWindow?.webContents) return { status: 'inactive' };
     return serviceSession ? serviceSession.connections() : tunnel.activeConnections();

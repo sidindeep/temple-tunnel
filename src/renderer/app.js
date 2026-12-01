@@ -160,6 +160,7 @@ function showPage(name) {
   Object.entries(elements.pages).forEach(([key, page]) => page.classList.toggle('active', key === name));
   if (name === 'logs') {
     if (currentState) renderLogs(currentState.logs, true);
+    void refreshRecentLogs();
     void refreshJournalActivity();
     void refreshActiveConnections();
   }
@@ -503,6 +504,20 @@ function renderLogs(logs, force = false) {
   lastLogText = text;
   elements.logOutput.textContent = text;
   elements.logOutput.scrollTop = elements.logOutput.scrollHeight;
+}
+
+let recentLogsPending = false;
+async function refreshRecentLogs() {
+  if (!currentState?.serviceMode || recentLogsPending || !elements.pages.logs.classList.contains('active')) return;
+  recentLogsPending = true;
+  try {
+    const logs = await window.temple.getRecentLogs();
+    if (elements.pages.logs.classList.contains('active')) renderLogs(logs);
+  } catch {
+    if (elements.pages.logs.classList.contains('active')) {
+      renderLogs([...currentState.logs, 'Не удалось обновить журнал подключения.']);
+    }
+  } finally { recentLogsPending = false; }
 }
 
 const journalMinuteTime = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' });
@@ -936,7 +951,7 @@ function render(state) {
   document.getElementById('speedPingButton').textContent = pingRefreshing ? 'Проверяем пинг…' : 'Тест пинга';
   document.getElementById('speedPingButton').disabled = elements.refreshButton.disabled || speedBusy;
   updateSpeedControls();
-  if (elements.pages.logs.classList.contains('active')) renderLogs(state.logs);
+  if (!state.serviceMode && elements.pages.logs.classList.contains('active')) renderLogs(state.logs);
   updateSubscriptionControls();
 }
 
@@ -1138,6 +1153,7 @@ function renderRetryCountdown() {
 setInterval(renderRetryCountdown, 250);
 setInterval(refreshJournalActivity, 5000);
 setInterval(refreshActiveConnections, 2000);
+setInterval(refreshRecentLogs, 2000);
 let speedBusy = false;
 let speedHasResult = false;
 function setSpeedStatus(text) {

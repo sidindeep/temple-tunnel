@@ -1,7 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { VERSION, normalizeRequest } = require('../src/windows-service/protocol');
+const { VERSION, MAX_FRAME, normalizeRequest } = require('../src/windows-service/protocol');
 const { createServiceRuntime } = require('../src/windows-service/runtime');
+const { createDesktopServiceSession } = require('../src/windows-service/desktop-session');
+const { createFileLog } = require('../src/file-log');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
 
 const first = 'a'.repeat(24);
 const second = 'b'.repeat(24);
@@ -60,7 +65,7 @@ test('service preserves supported XHTTP extra, including split TLS downloads', (
   assert.deepEqual(normalizeRequest(raw).servers[0].xhttpExtra, profile.xhttpExtra);
 });
 
-function controllerFixture({ occupied = false, foreign = false, stored = null, holdFirstStart = false, beforeFirstSave } = {}) {
+function controllerFixture({ occupied = false, foreign = false, stored = null, holdFirstStart = false, beforeFirstSave, fileLog } = {}) {
   const actions = [];
   let guardActive = occupied;
   let releaseStart;
@@ -119,9 +124,34 @@ function controllerFixture({ occupied = false, foreign = false, stored = null, h
     async beginShutdown() { actions.push('begin-shutdown'); },
     async shutdown() { actions.push('shutdown'); },
     finishShutdown() { actions.push('finish-shutdown'); }
-  }), store);
+  }), store, fileLog);
   return { runtime, actions };
 }
+
+test('desktop reads recent service diagnostics from encrypted history and a live connection', async (t) => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'temple-recent-log-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true }));
+  const protection = { protect: async value => Buffer.from(value), unprotect: async value => value, maxBytes: 96 * 1024 };
+  const priorLog = await createFileLog(directory, protection);
+  for (let index = 0; index < 60; index++) priorLog.write(`Проверка ${index} ${'сбой '.repeat(400)} password=private-secret`);
+  await priorLog.flush();
+  const fileLog = await createFileLog(directory, protection);
+  const { runtime } = controllerFixture({ fileLog });
+  await runtime.initialize();
+  await runtime.dispatch(connect());
+  const desktop = createDesktopServiceSession(async (command, data) => {
+    const response = await runtime.dispatch(request(command, data));
+    assert.ok(Buffer.byteLength(JSON.stringify(response)) < MAX_FRAME);
+    return response;
+  }, { getState: () => ({}), getServers: () => [], pushState() {} });
+  const entries = await desktop.recentLog();
+  assert.ok(entries.length > 23, 'the snapshot includes entries from rotated files');
+  assert.ok(entries.length < 61, 'older entries are omitted to fit the pipe');
+  assert.match(entries.at(-2).message, /^Проверка 59 .*password=\[REDACTED\]$/u);
+  assert.equal(entries.at(-1).message, 'Connected to private server');
+  assert.doesNotMatch(JSON.stringify(entries), /private-secret|\uFFFD/);
+  await runtime.shutdown();
+});
 
 test('service owns the session across independent commands and releases session protection on disconnect', async () => {
   const { runtime, actions } = controllerFixture();

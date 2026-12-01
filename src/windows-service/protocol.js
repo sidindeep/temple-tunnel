@@ -10,7 +10,7 @@ const VERSION = 1;
 const MAX_FRAME = 128 * 1024;
 const MAX_SERVERS = 32;
 const COMMANDS = new Set(['status', 'update-ready', 'connect', 'configure', 'switch', 'disconnect', 'connections', 'preview', 'blocks',
-  'journal', 'export-log', 'read-log', 'telemetry', 'diagnose', 'leak-test', 'probe-start', 'ping-start', 'diagnostic-poll', 'diagnostic-stop']);
+  'journal', 'recent-log', 'export-log', 'read-log', 'telemetry', 'diagnose', 'leak-test', 'probe-start', 'ping-start', 'diagnostic-poll', 'diagnostic-stop']);
 const SERVER_ID = /^[a-f0-9]{24}$/;
 const EXECUTABLE = /^[a-z]:\\(?:[^<>:"/\\|?*\x00-\x1f]+\\)*[^<>:"/\\|?*\x00-\x1f]+\.exe$/i;
 const SERVER_TEXT = {

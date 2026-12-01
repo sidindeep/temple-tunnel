@@ -94,12 +94,36 @@ async function fixture(overrides = {}) {
     createElementNS: namespaceURI => Object.assign(new Element(), { namespaceURI }),
     addEventListener() {}
   };
+  const intervals = new Map();
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/renderer/app.js'), 'utf8'), {
-    document, window: { temple }, setInterval() {}, console
+    document, window: { temple }, setInterval: callback => intervals.set(callback.name, callback), console
   });
   await new Promise(resolve => setImmediate(resolve));
-  return { nodes, nav, calls, snapshot: () => state, update: patch => { state = { ...state, ...patch }; changed(state); } };
+  return { nodes, nav, calls, intervals, snapshot: () => state, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
+
+test('connection log loads service diagnostics on navigation and refreshes only while visible', async () => {
+  let requests = 0;
+  const startup = '18:50:50  Запуск Temple Tunnel';
+  const { nodes, nav, intervals, update } = await fixture({
+    getRecentLogs: async () => [startup, `18:50:52  Запись службы ${++requests}`]
+  });
+  const refresh = intervals.get('refreshRecentLogs');
+  const output = nodes.get('logOutput');
+  update({ serviceMode: true, logs: [startup] });
+  await refresh();
+  assert.equal(requests, 0);
+  nav.find(button => button.dataset.page === 'logs').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(output.textContent, `${startup}\n18:50:52  Запись службы 1`);
+  update({ status: 'connected' });
+  assert.match(output.textContent, /Запись службы 1$/);
+  await refresh();
+  assert.match(output.textContent, /Запись службы 2$/);
+  nav.find(button => button.dataset.page === 'home').click();
+  await refresh();
+  assert.equal(requests, 2);
+});
 
 test('subscription card shows remaining quota and paste fills a masked field without submitting', async () => {
   let clipboardReads = 0;

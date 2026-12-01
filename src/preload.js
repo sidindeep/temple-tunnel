@@ -37,6 +37,7 @@ contextBridge.exposeInMainWorld('temple', {
   toggleTunnel: () => ipcRenderer.invoke('tunnel:toggle'),
   setTunnelEnabled: enabled => ipcRenderer.invoke('tunnel:set-enabled', enabled),
   getJournalActivity: (filter) => ipcRenderer.invoke('logs:activity', filter),
+  getRecentLogs: () => ipcRenderer.invoke('logs:recent'),
   getActiveConnections: () => ipcRenderer.invoke('logs:connections'),
   previewRoute: (request) => ipcRenderer.invoke('logs:preview-route', request),
   exportJournalActivity: (filter) => ipcRenderer.invoke('logs:export-activity', filter),

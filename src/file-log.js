@@ -13,6 +13,8 @@ const CONNECTION_FAILURES = new Map([
 ]);
 const CONNECTION_ROUTE_LABELS = { direct: 'напрямую', vpn: 'через VPN' };
 const MAX_TRACKED_CONNECTIONS = 16384;
+const RECENT_LOG_LIMIT = 120;
+const RECENT_SCAN_BYTES = 512 * 1024;
 
 function sanitizeLog(message) {
   return String(message)
@@ -80,6 +82,21 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
       reported = false;
     });
   }
+  function decryptEntry(line) {
+    const data = Buffer.from(line, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+    decipher.setAuthTag(data.subarray(12, 28));
+    const item = JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
+    return { time: item.time, message: sanitizeLog(item.message) };
+  }
+
+  function readAfterFlush(read) {
+    flush();
+    const job = queue.then(read);
+    queue = job.catch(() => {});
+    return job;
+  }
+
   return {
     write(message) {
       const clean = sanitizeLog(message).slice(0, Math.min(4096, Math.max(32, Math.floor(maxBytes / 12))));
@@ -89,28 +106,54 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
       if (!timer) { timer = setTimeout(flush, 250); timer.unref?.(); }
     },
     flush,
-    async exportText() {
-      await flush();
-      const rows = [];
-      // Serialize reading with rotation/writes to keep export consistent.
-      const job = queue.then(async () => {
+    recentEntries() {
+      return readAfterFlush(async () => {
+        const entries = [];
+        const cutoff = Date.now() - days * 86400000;
+        let remaining = RECENT_SCAN_BYTES;
+        for (const name of files) {
+          let handle;
+          try { handle = await fs.open(name, 'r'); } catch (error) {
+            if (error.code === 'ENOENT') continue;
+            throw error;
+          }
+          try {
+            const { size } = await handle.stat();
+            const start = Math.max(0, size - remaining);
+            const chunks = [];
+            for await (const chunk of handle.createReadStream({ start, autoClose: false })) chunks.push(chunk);
+            const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+            remaining -= size - start;
+            for (let index = lines.length - 1; index >= Number(start > 0); index--) {
+              if (!lines[index]) continue;
+              let entry;
+              try { entry = decryptEntry(lines[index]); } catch { continue; }
+              if (Date.parse(entry.time) >= cutoff) entries.push(entry);
+              if (entries.length === RECENT_LOG_LIMIT) return entries.reverse();
+            }
+            if (!remaining) break;
+          } finally {
+            await handle.close();
+          }
+        }
+        return entries.reverse();
+      });
+    },
+    exportText() {
+      return readAfterFlush(async () => {
+        const rows = [];
         for (const name of [...files].reverse()) {
           let content;
           try { content = await fs.readFile(name, 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
           for (const line of content.split('\n').filter(Boolean)) {
             try {
-              const data = Buffer.from(line, 'base64');
-              const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
-              decipher.setAuthTag(data.subarray(12, 28));
-              const item = JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
-              if (Date.parse(item.time) >= Date.now() - days * 86400000) rows.push(`${item.time}  ${sanitizeLog(item.message)}`);
+              const { time, message } = decryptEntry(line);
+              if (Date.parse(time) >= Date.now() - days * 86400000) rows.push(`${time}  ${message}`);
             } catch { rows.push('[Повреждённая запись пропущена]'); }
           }
         }
+        return rows.join('\n') + '\n';
       });
-      queue = job.catch(() => {});
-      await job;
-      return rows.join('\n') + '\n';
     }
   };
 }
@@ -266,5 +309,5 @@ function attachCoreLogReader(stream, onLine) {
 }
 module.exports = {
   createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader,
-  readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS
+  readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS, RECENT_LOG_LIMIT
 };

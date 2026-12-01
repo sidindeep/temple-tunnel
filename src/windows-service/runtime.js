@@ -275,6 +275,19 @@ function createServiceRuntime(root, createController = createTunnelController, s
     if (request.command === 'connections') return success(await tunnel.activeConnections());
     if (request.command === 'preview') return success(await tunnel.routePreview(request.input));
     if (request.command === 'blocks') return success(journalActivity.snapshot().blocks);
+    if (request.command === 'recent-log') {
+      try {
+        if (!fileLog) throw new Error('Service log unavailable');
+        const entries = await fileLog.recentEntries();
+        let remaining = MAX_FRAME - 128;
+        // Keep the newest complete entries within one authenticated pipe response.
+        for (let index = entries.length - 1; index >= 0; index--) {
+          remaining -= Buffer.byteLength(JSON.stringify(entries[index])) + 1;
+          if (remaining < 0) return success(entries.slice(index + 1));
+        }
+        return success(entries);
+      } catch { return { version: VERSION, ok: false, error: 'log-unavailable' }; }
+    }
     if (request.command === 'export-log') {
       try { return success(await logExport.start()); }
       catch { return { version: VERSION, ok: false, error: 'log-unavailable' }; }
