@@ -1299,11 +1299,7 @@ function createTunnelController(state, host) {
       const directCandidate = async () => ({server:hysteriaCandidate,result:{
         resolvedServer:await resolveServer(hysteriaCandidate, undefined, 5000, signal)
       }});
-      const pending = manualAttempt ? resolveServer(server, undefined, 5000, signal)
-        .then(resolvedServer => ({ server, result: { resolvedServer } }))
-        : rebuild ? Promise.resolve({ server, result: verifiedSwitch.result })
-        : candidates[0]?.protocol === 'hysteria2' ? directCandidate()
-        : selectWorkingServer(candidates.filter(candidate => candidate.protocol !== 'hysteria2'), (candidate, probeSignal) => {
+      const probeCandidate = (candidate, probeSignal) => {
         const label = crypto.createHash('sha256').update(candidate.id).digest('hex').slice(0, 12);
         stage(`Проверка кандидата ${label}; транспорт: ${candidate.transport}.`);
         return probeServer(candidate, executable, xrayExecutable, {
@@ -1311,7 +1307,19 @@ function createTunnelController(state, host) {
           upstreamInterface: directDns.interfaceName,
           onStage: (name, ms) => stage(`Кандидат ${label}: ${name}, ${ms} мс.`)
         });
-      }, {
+      };
+      const resolveManualCandidate = async () => {
+        if (server.transport === 'tcp' && server.security === 'reality') {
+          const result = await probeCandidate(server, signal);
+          if (result.status === 'ok') return { server, result };
+        }
+        // A probe that cannot confirm a profile must not veto an explicit connection.
+        return { server, result: { resolvedServer: await resolveServer(server, undefined, 5000, signal) } };
+      };
+      const pending = manualAttempt ? resolveManualCandidate()
+        : rebuild ? Promise.resolve({ server, result: verifiedSwitch.result })
+        : candidates[0]?.protocol === 'hysteria2' ? directCandidate()
+        : selectWorkingServer(candidates.filter(candidate => candidate.protocol !== 'hysteria2'), probeCandidate, {
         signal, concurrency: state.connectionStrategy === 'manual' ? 1 : 3,
         hedgeMs: hedgeDelay(recentSuccess, automatic),
         onResult: (candidate, result) => {

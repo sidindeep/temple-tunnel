@@ -21,7 +21,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
   const handlers = {};
   const profiles = ['a','b','c'].map(id=>({id,name:id,host:'192.0.2.1',port:443,transport:'tcp',security:'none',uuid:'test'}));
   if(xhttp)for(const profile of profiles)profile.transport='xhttp';
-  if(realityXray)for(const profile of profiles)profile.security='reality';
+  if(realityXray)for(const profile of profiles)Object.assign(profile,{security:'reality',publicKey:'test'});
   if(hysteria)for(const profile of profiles)Object.assign(profile,{protocol:'hysteria2',transport:'hysteria2',password:'test',security:'tls',serverName:'example.com'});
   const context = vm.createContext({
     require(name) {
@@ -280,6 +280,32 @@ test('a verified TCP fallback starts Xray alongside the working TUN',async()=>{
  try{await h.context.start();assert.equal(h.context.snapshot().status,'connected');assert.equal(h.seen.tunStarts,2);assert.equal(h.context.runTunnelTest('activePool.bridgeIds.has(state.selectedServerId)'),true);
  assert.equal(h.context.runTunnelTest('[...activePool.members.keys()].every(id=>activePool.bridgeIds.has(id))'),true);}
  finally{await h.dispose();}
+});
+
+test('a cold manual TCP/REALITY connection uses the verified Xray fallback for the selected server', async t => {
+  const h = await harness({ strategy: 'manual', realityXray: true });
+  t.after(() => h.dispose());
+  h.context.runTunnelTest("state.selectedServerId = 'b'");
+
+  await h.context.runTunnelTest('startManualConnection()');
+
+  assert.deepEqual(h.seen.probes, ['b']);
+  assert.equal(h.context.snapshot().status, 'connected');
+  assert.equal(h.context.snapshot().selected, 'b');
+  assert.equal(h.context.runTunnelTest('activePool.bridgeIds.has(state.selectedServerId)'), true);
+  assert.equal(h.seen.tunNames.length, 1);
+});
+
+test('an inconclusive TCP/REALITY probe still allows the manual connection', async t => {
+  const h = await harness({ strategy: 'manual', realityXray: true, allOffline: true });
+  t.after(() => h.dispose());
+
+  await h.context.runTunnelTest('startManualConnection()');
+
+  assert.deepEqual(h.seen.probes, ['a']);
+  assert.equal(h.context.snapshot().status, 'connected');
+  assert.equal(h.context.snapshot().selected, 'a');
+  assert.equal(h.seen.tunStarts, 1);
 });
 
 test('Hysteria authenticates only in the main core and does not warm reserve sessions',async()=>{
