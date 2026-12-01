@@ -15,11 +15,13 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     GUARD_FOREIGN: 'Kill Switch принадлежит другому экземпляру Temple Tunnel.',
     GUARD_UNKNOWN: 'Служба не смогла прочитать состояние Kill Switch.',
     SESSION_UNREADABLE: 'Служба не смогла прочитать предыдущую сессию. Нажмите «Отключить», чтобы снять её блокировку.',
+    MANUAL_CONNECTION_FAILED: 'Не удалось подключиться к выбранному серверу. VPN отключён.',
     SESSION_RECOVERY_FAILED: 'Служба не смогла восстановить VPN. Нажмите «Отключить», чтобы снять её блокировку.',
     SESSION_PERSIST_FAILED: 'Служба не смогла сохранить состояние сессии.'
   };
   let latest;
   let warning = '';
+  let switchWarning = '';
   let pending;
   let closed = false;
   let commandPending = false;
@@ -34,12 +36,13 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     if (latest && snapshot.notice && latest.notice?.id !== snapshot.notice.id) {
       notify(snapshot.notice.title, snapshot.notice.body);
     }
+    if (snapshot.status !== latest?.status || snapshot.serverId !== latest?.serverId) switchWarning = '';
     latest = snapshot;
     warning = '';
     state.status = snapshot.status;
     state.error = snapshot.status === 'error'
       ? failureText[snapshot.failure] || 'Служба Temple Tunnel не смогла подключиться к серверу VPN.'
-      : '';
+      : snapshot.status === 'disconnected' && snapshot.failure === 'MANUAL_CONNECTION_FAILED' ? failureText[snapshot.failure] : '';
     if (snapshot.serverId && !canSelectWithoutSwitch(snapshot)) state.selectedServerId = snapshot.serverId;
     if (changed) pushState();
   }
@@ -57,14 +60,15 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     }
     if (!response.ok) {
       if (response.result?.status && commandPending) apply(response.result);
-      throw new Error({
-        'unreachable-server': 'Новый сервер не прошёл проверку. Текущий VPN сохранён.',
+      const message = {
+        'unreachable-server': 'Не удалось проверить выбранный сервер. VPN работает через прежний сервер.',
         'stale-session': 'Активная сессия изменилась. Обновление подписки отложено.',
         'inactive-or-unknown-server': 'Этот сервер недоступен для текущего подключения.',
         'disconnect-first': 'Сначала отключите текущий VPN.',
         'diagnostic-busy': 'Проверка уже выполняется.',
         'log-unavailable': 'Зашифрованный журнал службы недоступен.'
-      }[response.error] || failureText[response.result?.failure] || 'Служба Temple Tunnel отклонила команду.');
+      }[response.error] || failureText[response.result?.failure] || 'Служба Temple Tunnel отклонила команду.';
+      throw Object.assign(new Error(message), { code: response.error });
     }
     return response.result;
   }
@@ -235,9 +239,21 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     refresh, toggle, setEnabled, editConfiguration, withIdleServiceForUpdate,
     disconnect: () => change(() => send('disconnect')),
     switchServer: (serverId, saveSelection = () => {}) => exclusive(async snapshot => {
+      if (switchWarning) {
+        switchWarning = '';
+        pushState();
+      }
       if (snapshot.status === 'connected') {
         const server = getServers().find(item => item.id === serverId && isServiceServerSupported(item));
-        const switched = await send('switch', { serverId, server });
+        let switched;
+        try {
+          switched = await send('switch', { serverId, server });
+        } catch (error) {
+          if (error.code !== 'unreachable-server') throw error;
+          switchWarning = error.message;
+          pushState();
+          return;
+        }
         apply(switched);
         if (switched.serverId !== serverId) throw new Error('Служба сохранила предыдущий сервер.');
       } else if (!canSelectWithoutSwitch(snapshot)) {
@@ -261,7 +277,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
       && Boolean(latest.guardKnown && latest.guardActive),
     recovering: () => Boolean(latest?.recovering),
     retryAt: () => latest?.retryAt || 0,
-    warning: () => warning,
+    warning: () => warning || switchWarning,
     close() { closed = true; pingController?.abort(); }
   };
 }

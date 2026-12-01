@@ -16,7 +16,14 @@ function fixture(initial = 'disconnected', profiles = [profile(initialServer)]) 
       lastConnect = input;
       actual = { ...actual, status: 'connected', guardActive: true };
     }
-    if (command === 'switch' && input.serverId !== 'rollback') actual = { ...actual, serverId: input.serverId };
+    if (command === 'switch') {
+      if (input.serverId === 'unreachable') return { ok: false, error: 'unreachable-server' };
+      if (input.serverId === 'failed') {
+        actual = { ...actual, serverId: input.serverId, status: 'disconnected', guardActive: false, failure: 'MANUAL_CONNECTION_FAILED' };
+        return { ok: true, result: actual };
+      }
+      if (input.serverId !== 'rollback') actual = { ...actual, serverId: input.serverId };
+    }
     if (command === 'disconnect') actual = { ...actual, status: 'disconnected', guardActive: false };
     return { ok: true, result: actual };
   };
@@ -46,10 +53,41 @@ test('closing a desktop session leaves the service connected and a reopened sess
   assert.equal(state.killSwitch, 'session');
 });
 
+test('a failed manual connection shows the service failure while disconnected', async () => {
+  const { open, state } = fixture('connected');
+  const session = open();
+  await session.switchServer('failed', () => { state.selectedServerId = 'failed'; });
+  assert.equal(state.status, 'disconnected');
+  assert.equal(state.selectedServerId, 'failed');
+  assert.equal(state.error, 'Не удалось подключиться к выбранному серверу. VPN отключён.');
+  await session.refresh();
+  assert.match(state.error, /VPN отключён/);
+});
+
 test('desktop switch preserves the actual server if the service rolls back', async () => {
   const { open, state } = fixture('connected');
   await assert.rejects(open().switchServer('rollback'), /предыдущий сервер/);
   assert.equal(state.selectedServerId, initialServer);
+});
+
+test('a failed server precheck warns without changing the active connection or saving the target', async () => {
+  const { open, state, commands } = fixture('connected');
+  const session = open();
+  await session.switchServer('unreachable', () => assert.fail('Rejected server must not be saved'));
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, initialServer);
+  assert.equal(session.warning(), 'Не удалось проверить выбранный сервер. VPN работает через прежний сервер.');
+  await session.refresh();
+  assert.match(session.warning(), /VPN работает/);
+  assert.ok(!commands.includes('disconnect'));
+
+  await session.switchServer('other');
+  assert.equal(state.selectedServerId, 'other');
+  assert.equal(session.warning(), '');
+
+  await session.switchServer('unreachable');
+  await session.disconnect();
+  assert.equal(session.warning(), '');
 });
 
 test('Preview settings use the service both before connection and during an active session', async () => {

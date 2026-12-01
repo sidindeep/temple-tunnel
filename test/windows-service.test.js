@@ -65,7 +65,7 @@ test('service preserves supported XHTTP extra, including split TLS downloads', (
   assert.deepEqual(normalizeRequest(raw).servers[0].xhttpExtra, profile.xhttpExtra);
 });
 
-function controllerFixture({ occupied = false, foreign = false, stored = null, holdFirstStart = false, beforeFirstSave, fileLog } = {}) {
+function controllerFixture({ occupied = false, foreign = false, stored = null, holdFirstStart = false, beforeFirstSave, fileLog, failManual = false } = {}) {
   const actions = [];
   let guardActive = occupied;
   let releaseStart;
@@ -109,12 +109,22 @@ function controllerFixture({ occupied = false, foreign = false, stored = null, h
       await host.saveState();
     },
     beginServerSwitch: () => () => {},
+    journalProfileLabel: id => id,
+    async startManualConnection() {
+      if (!failManual || state.selectedServerId !== second) return this.startTunnel();
+      actions.push(state.selectedServerId);
+      state.status = 'disconnected';
+      state.error = 'VPN отключён.';
+      guardActive = state.killSwitch === 'always';
+      host.onConnectionFailure('MANUAL_CONNECTION_FAILED');
+      return false;
+    },
     validateGuardSettings() {},
     async applyGuardSettings(settings, running) {
       guardActive = settings.killSwitch === 'always' || (running && settings.killSwitch === 'session');
       actions.push('apply:' + settings.killSwitch);
     },
-    verifyServerBeforeSwitch: async server => server.id === second,
+    verifyServerBeforeSwitch: async server => ({ ok: server.id === second }),
     async manualDisconnect() {
       state.status = 'disconnected';
       guardActive = state.killSwitch === 'always';
@@ -150,6 +160,21 @@ test('desktop reads recent service diagnostics from encrypted history and a live
   assert.match(entries.at(-2).message, /^Проверка 59 .*password=\[REDACTED\]$/u);
   assert.equal(entries.at(-1).message, 'Connected to private server');
   assert.doesNotMatch(JSON.stringify(entries), /private-secret|\uFFFD/);
+  await runtime.shutdown();
+});
+
+test('service leaves a failed manual target selected and clears the active session', async () => {
+  const { runtime, actions } = controllerFixture({ failManual: true });
+  await runtime.initialize();
+  await runtime.dispatch(connect());
+  const response = await runtime.dispatch(request('switch', { serverId: second }));
+  assert.equal(response.ok, true);
+  assert.equal(response.result.status, 'disconnected');
+  assert.equal(response.result.failure, 'MANUAL_CONNECTION_FAILED');
+  assert.equal(response.result.serverId, second);
+  assert.equal(response.result.guardActive, false);
+  assert.equal(actions.at(-1), 'clear');
+  assert.equal(actions.filter(action => action === first).length, 1);
   await runtime.shutdown();
 });
 

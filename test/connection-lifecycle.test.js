@@ -655,7 +655,7 @@ test('clicking a server explicitly selects manual mode and switches to that serv
     assert.deepEqual(new Set(trace.map(entry => entry[1])).size, 1);
     const stages = trace.map(entry => entry[3].split(' | ')[0]);
     assert.deepEqual(stages, [
-      'Сервер выбран', 'Начало предварительной проверки', 'Этап предварительной проверки завершён',
+      'Сервер выбран',
       'Начало шага WFP', 'Шаг WFP завершён', 'Запрос к селектору', 'Селектор подтвердил смену',
       'Новый выход ответил на защищённую проверку', 'Горячее переключение завершено'
     ]);
@@ -685,69 +685,87 @@ test('switching a prepared server keeps the WFP rules for the running TUN', asyn
   assert.ok(h.seen.logs.some(line => line.includes('Фильтры WFP сохранены')));
 });
 
-test('an unavailable prepared server leaves the working selector and saved preference intact', async t => {
+test('manual selection attempts a prepared server despite a failed ping', async t => {
   const h = await harness();
   t.after(() => h.dispose());
   await h.context.start();
-  const previous = h.context.snapshot().selected;
-  const saves = h.seen.saves;
   h.seen.reserveResult = { status: 'timeout', ms: null, kind: 'tunnel' };
+  h.seen.probes.length = 0;
+  const checks = h.seen.reserveChecks;
   const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
 
   assert.equal(state.status, 'connected');
-  assert.equal(state.selectedServerId, previous);
-  assert.equal(state.connectionStrategy, 'auto');
-  assert.match(state.warning, /Текущий VPN сохранён/);
-  assert.deepEqual(h.seen.switches, []);
-  assert.equal(h.seen.saves, saves);
+  assert.equal(state.selectedServerId, 'c');
+  assert.equal(state.connectionStrategy, 'manual');
+  assert.deepEqual(h.seen.switches, ['c']);
+  assert.deepEqual(h.seen.probes, []);
+  assert.equal(h.seen.reserveChecks, checks);
   assert.equal(h.seen.tunStarts, 1);
 });
 
-test('an unprepared XHTTP server is checked through the physical interface before replacing the working VPN', async t => {
+test('manual selection attempts an unprepared XHTTP server without preflight', async t => {
   const h = await harness();
   t.after(() => h.dispose());
   h.context.runTunnelTest("profiles.find(profile => profile.id === 'c').transport = 'xhttp'");
   await h.context.start();
-  const previous = h.context.snapshot().selected;
   h.seen.probes.length = 0;
-  h.seen.unreachableServer = 'c';
+  const starts = h.seen.tunStarts;
   const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
 
-  assert.deepEqual(h.seen.probes, ['c']);
-  assert.equal(h.seen.probeInterface, 'Ethernet');
   assert.equal(state.status, 'connected');
-  assert.equal(state.selectedServerId, previous);
-  assert.equal(h.seen.tunStarts, 1);
+  assert.equal(state.selectedServerId, 'c');
+  assert.deepEqual(h.seen.probes, []);
+  assert.deepEqual(h.seen.switches, []);
+  assert.ok(h.seen.tunStarts > starts);
 });
 
-test('disconnecting cancels the requested profile check before it can change the selection', async t => {
-  const h = await harness({ reserveDelay: 1000 });
+test('disconnecting during manual switching cancels the attempt without reviving the tunnel', async t => {
+  const h = await harness({ switchDelay: 1000 });
   t.after(() => h.dispose());
   await h.context.start();
-  const previous = h.context.snapshot().selected;
   const selecting = h.handlers['settings:update'](null, { selectedServerId: 'c' });
-  while (!h.seen.reserveChecks) await delay(1);
+  while (!h.seen.switches.length) await delay(1);
   await h.context.disconnect();
   await selecting;
 
   assert.equal(h.context.snapshot().status, 'disconnected');
-  assert.equal(h.context.snapshot().selected, previous);
-  assert.deepEqual(h.seen.switches, []);
+  assert.equal(h.context.snapshot().selected, 'c');
+  assert.equal(h.context.snapshot().error, '');
 });
 
-test('a failed verification after changing the selector restores the working server without restarting TUN', async t => {
+test('a failed manual switch disconnects and keeps the failed target selected', async t => {
   const h = await harness();
   t.after(() => h.dispose());
+  fakeGuard(h);
   await h.context.start();
-  const previous = h.context.snapshot().selected;
   h.context.runTunnelTest("waitForVerifiedTunnel = async () => { throw new Error('temporary timeout'); }");
   const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
 
-  assert.deepEqual(h.seen.switches, ['c', previous]);
-  assert.equal(state.status, 'connected');
-  assert.equal(state.selectedServerId, previous);
-  assert.match(state.warning, /Предыдущий VPN восстановлен/);
+  assert.deepEqual(h.seen.switches, ['c']);
+  assert.equal(state.status, 'disconnected');
+  assert.equal(state.selectedServerId, 'c');
+  assert.match(state.error, /VPN отключён/);
+  assert.equal(h.context.snapshot().running, false);
   assert.equal(h.seen.tunStarts, 1);
+  assert.equal(h.seen.guardActive, false);
+  assert.equal(h.seen.guardEvents.at(-1), 'clear');
+});
+
+test('a failed fresh manual connection leaves permanent protection armed without retrying', async t => {
+  const h = await harness({ strategy: 'manual', verifyError: new Error('temporary timeout') });
+  t.after(() => h.dispose());
+  fakeGuard(h, 'always');
+  await h.context.runTunnelTest('startManualConnection()');
+
+  assert.equal(h.context.snapshot().status, 'disconnected');
+  assert.equal(h.context.snapshot().selected, 'a');
+  assert.match(h.context.snapshot().error, /VPN отключён/);
+  assert.equal(h.context.snapshot().recovery, false);
+  assert.equal(h.context.snapshot().running, false);
+  assert.deepEqual(h.seen.probes, []);
+  assert.equal(h.seen.tunStarts, 1);
+  assert.equal(h.seen.guardActive, true);
+  assert.equal(h.seen.guardEvents.at(-1), '-');
 });
 
 test('failed control API falls back to verified cold connection',async()=>{

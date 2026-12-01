@@ -901,7 +901,7 @@ function createTunnelController(state, host) {
   }
 
   async function verifyServerBeforeSwitch(server) {
-    if (state.status !== 'connected' || !coreProcess || !activeHealthPort || server.protocol === 'hysteria2') return true;
+    if (state.status !== 'connected' || !coreProcess || !activeHealthPort || server.protocol === 'hysteria2') return { ok: true };
     const controller = new AbortController();
     serverSwitchProbe = controller;
     const operationId = tunnelOperationId;
@@ -915,24 +915,32 @@ function createTunnelController(state, host) {
       let result;
       if (port) {
         result = await checkTunnelConnectivity(port, 5000, undefined, signal, { staggerMs: probeStaggerMs(server) });
-      } else {
-        const { interfaceName } = await detectWindowsDirectDns();
-        if (!stillCurrent()) return false;
-        if (interfaceName) {
-          result = await probeServer(server, host.corePath(), host.xrayPath(), { signal, upstreamInterface: interfaceName });
-        }
+        if (!stillCurrent()) return { ok: false };
+        if (result.status === 'ok') return { ok: true };
+        host.log(`Проверка профиля ${profile} в текущем пуле: ${result.status === 'timeout' ? 'тайм-аут' : 'ошибка'}. Проверяем отдельно.`);
       }
-      if (!stillCurrent()) return false;
-      if (result?.status === 'ok') return true;
+      const { interfaceName } = await detectWindowsDirectDns();
+      if (!stillCurrent()) return { ok: false };
+      result = interfaceName
+        ? await probeServer(server, host.corePath(), host.xrayPath(), { signal, upstreamInterface: interfaceName })
+        : undefined;
+      if (!stillCurrent()) return { ok: false };
+      if (result?.status === 'ok') {
+        if (port) host.log(`Отдельная проверка профиля ${profile} пройдена. Туннель будет пересоздан для этого профиля.`);
+        return { ok: true, verifiedSwitch: port ? { serverId: server.id, result } : undefined };
+      }
       if (result) serverLatencies.set(server.id, { status: result.status, ms: result.ms, kind: 'tunnel', checkedAt: Date.now() });
       state.warning = result ? 'Выбранный сервер не прошёл проверку. Текущий VPN сохранён.'
         : 'Не удалось определить физический интерфейс для проверки. Текущий VPN сохранён.';
-      const reason = result?.status === 'timeout' ? 'тайм-аут' : result ? 'ошибка проверки' : 'физический интерфейс недоступен';
-      host.log(`Профиль ${profile} не подтверждён (${reason}). Текущий VPN сохранён.`);
+      const reason = !result ? 'физический интерфейс недоступен'
+        : result.reason === 'dns' ? 'не удалось определить адрес сервера'
+        : result.status === 'auth-error' ? 'отказ авторизации'
+        : result.status === 'timeout' ? 'тайм-аут' : 'ошибка проверки';
+      host.log(`Отдельная проверка профиля ${profile} не пройдена (${reason}). Текущий VPN сохранён.`);
       host.pushState();
-      return false;
+      return { ok: false };
     } catch (error) {
-      if (!stillCurrent()) return false;
+      if (!stillCurrent()) return { ok: false };
       throw error;
     } finally {
       if (serverSwitchProbe === controller) serverSwitchProbe = undefined;
@@ -948,7 +956,7 @@ function createTunnelController(state, host) {
     return undefined;
   }
 
-  async function tryHotSwitch(automatic, operationId, switchTrace) {
+  async function tryHotSwitch(automatic, operationId, switchTrace, manualAttempt) {
     const pool = activePool;
     const unavailable = hotSwitchUnavailable(pool);
     if (unavailable) {
@@ -1018,6 +1026,7 @@ function createTunnelController(state, host) {
       const reason = error?.code === 'AUTH_FAILED' ? 'сервер отклонил авторизацию'
         : child.exitCode !== null ? 'ядро завершилось' : phase;
       switchTrace?.('Горячая проверка не пройдена', reason);
+      if (manualAttempt && outboundChanged) throw error;
       if (!automatic && wasConnected && outboundChanged && previousId !== id && pool.activeId === previousId
         && coreProcess === child && child.exitCode === null) {
         let restored;
@@ -1059,12 +1068,32 @@ function createTunnelController(state, host) {
     }
   }
 
-  async function startTunnel({ automatic = false, retry = false, switchTrace } = {}) {
+  async function startManualConnection(options) {
+    const operationId = tunnelOperationId + 1;
+    try {
+      await startTunnel({ ...options, manualAttempt: true });
+    } catch (error) {
+      if (operationId !== tunnelOperationId) return;
+      const message = connectionErrorMessages[classifyConnectionError(error)];
+      const disconnect = manualDisconnect();
+      const cleanupId = tunnelOperationId;
+      await disconnect;
+      if (cleanupId !== tunnelOperationId) return;
+      state.warning = '';
+      state.error = `VPN отключён. ${message}`;
+      host.onConnectionFailure?.('MANUAL_CONNECTION_FAILED');
+      host.pushState();
+      return false;
+    }
+  }
+
+  async function startTunnel({ automatic = false, retry = false, switchTrace, verifiedSwitch, manualAttempt = false } = {}) {
     serverSwitchProbe?.abort();
     if (!retry && !automatic) { networkRetryAttempt = 0; networkRetryAt = 0; }
     const operationId = ++tunnelOperationId;
+    const rebuild = verifiedSwitch?.serverId === state.selectedServerId;
     if (state.killSwitch !== 'off' && !isTunnelActive()) { state.status = 'connecting'; host.pushState(); }
-    const reuseProtection = state.killSwitch !== 'off' && activePool?.activeId !== state.selectedServerId
+    const reuseProtection = !rebuild && state.killSwitch !== 'off' && activePool?.activeId !== state.selectedServerId
       && !networkSuspended && host.isOnline() !== false && !hotSwitchUnavailable(activePool);
     switchTrace?.('Начало шага WFP', switchNetworkState());
     let reusedProtection;
@@ -1081,12 +1110,13 @@ function createTunnelController(state, host) {
     }
     if (networkSuspended || host.isOnline() === false) {
       switchTrace?.('Переключение приостановлено', 'сеть недоступна или система приостановлена');
+      if (manualAttempt) throw connectionError('NETWORK_FAILED', 'Сеть недоступна.');
       if (!isTunnelActive()) state.status = 'connecting';
       await pauseForNetwork(networkSuspended ? 'suspend' : 'offline');
       return;
     }
     networkReconnect = false;
-    if (await tryHotSwitch(automatic, operationId, switchTrace)) return;
+    if (!rebuild && await tryHotSwitch(automatic, operationId, switchTrace, manualAttempt)) return;
     if (operationId !== tunnelOperationId) return;
     switchTrace?.('Начато полное переподключение', switchNetworkState());
     const startedAt = Date.now();
@@ -1148,7 +1178,10 @@ function createTunnelController(state, host) {
       const directCandidate = async () => ({server:hysteriaCandidate,result:{
         resolvedServer:await resolveServer(hysteriaCandidate, undefined, 5000, signal)
       }});
-      const pending = candidates[0]?.protocol === 'hysteria2' ? directCandidate()
+      const pending = manualAttempt ? resolveServer(server, undefined, 5000, signal)
+        .then(resolvedServer => ({ server, result: { resolvedServer } }))
+        : rebuild ? Promise.resolve({ server, result: verifiedSwitch.result })
+        : candidates[0]?.protocol === 'hysteria2' ? directCandidate()
         : selectWorkingServer(candidates.filter(candidate => candidate.protocol !== 'hysteria2'), (candidate, probeSignal) => {
         const label = crypto.createHash('sha256').update(candidate.id).digest('hex').slice(0, 12);
         stage(`Проверка кандидата ${label}; транспорт: ${candidate.transport}.`);
@@ -1467,6 +1500,10 @@ function createTunnelController(state, host) {
       await removeRuntimeConfig(coreConfigFile);
       await removeRuntimeConfig(xrayConfigFile);
       if (staleOperation) return;
+      if (manualAttempt) {
+        stage(`Ошибка подключения: ${classifyConnectionError(error)}; код: ${error.code || 'NETWORK_FAILED'}.`);
+        throw error;
+      }
       state.status = 'error';
       state.warning = '';
       const reason = classifyConnectionError(error);
@@ -1688,6 +1725,7 @@ function createTunnelController(state, host) {
     isTunnelActive,
     stopTunnel,
     verifyServerBeforeSwitch,
+    startManualConnection,
     startTunnel,
     initializeGuard,
     startMonitoring,
@@ -1713,7 +1751,6 @@ function createTunnelController(state, host) {
     guardActive: () => Boolean(networkGuard?.active),
     guardKnown: () => Boolean(networkGuard?.known),
     inspectGuard: () => networkGuard?.inspect(),
-    cancelSwitchProbe: () => serverSwitchProbe?.abort(),
     validateGuardSettings: settings => guardArguments(settings, guardCores()),
     applyGuardSettings
   };

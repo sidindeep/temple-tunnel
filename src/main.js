@@ -246,7 +246,8 @@ async function setLocalTunnelEnabled(enabled) {
   localPowerAttempt = attempt;
   state.status = 'connecting';
   state.error = '';
-  attempt.done = tunnel.startTunnel().catch(error => {
+  const connect = state.connectionStrategy === 'manual' ? tunnel.startManualConnection : tunnel.startTunnel;
+  attempt.done = connect().catch(error => {
     if (localPowerAttempt === attempt && state.status !== 'error') {
       state.status = 'error';
       state.error = error.message;
@@ -760,21 +761,9 @@ async function updateTunnelSettings(update) {
     if (!isSupportedTransport(selected.transport)) {
       throw new Error(`${String(selected.transport).toUpperCase()} пока не поддерживается встроенным VPN-движком. Выберите сервер TCP/REALITY из списка.`);
     }
-    tunnel.cancelSwitchProbe();
-    if (requestedServerId !== state.selectedServerId) {
-      if (isLocalTunnelActive()) {
-        switchTrace = tunnel.beginServerSwitch('вручную');
-        switchTrace('Сервер выбран', `${tunnel.journalProfileLabel(selected.id, selected.transport)} | ${tunnel.switchNetworkState()}`);
-        switchTrace('Начало предварительной проверки');
-      }
-      let accepted;
-      try { accepted = await tunnel.verifyServerBeforeSwitch(selected); }
-      catch (error) {
-        switchTrace?.('Ошибка предварительной проверки');
-        throw error;
-      }
-      switchTrace?.(accepted ? 'Этап предварительной проверки завершён' : 'Смена отклонена на предварительной проверке');
-      if (!accepted) return publicState();
+    if (requestedServerId !== state.selectedServerId && isLocalTunnelActive()) {
+      switchTrace = tunnel.beginServerSwitch('вручную');
+      switchTrace('Сервер выбран', `${tunnel.journalProfileLabel(selected.id, selected.transport)} | ${tunnel.switchNetworkState()}`);
     }
     if (tunnel.manualStopSince(disconnectId)) return publicState();
   }
@@ -830,7 +819,10 @@ async function updateTunnelSettings(update) {
   await saveState();
   if (serviceSession) { pushState(); return publicState(); }
   if (tunnel.manualStopSince(disconnectId)) { pushState(); return publicState(); }
-  if (tunnelRunning && routingChanged) await tunnel.startTunnel({ switchTrace });
+  if (tunnelRunning && routingChanged) {
+    if (switchTrace) await tunnel.startManualConnection({ switchTrace });
+    else await tunnel.startTunnel();
+  }
   else {
     if (!tunnelRunning && state.killSwitch === 'always') await tunnel.armGuard();
     else if (!tunnelRunning && routingChanged && state.killSwitch === 'session' && tunnel.guardActive()) await tunnel.armGuard();
@@ -1503,7 +1495,7 @@ app.whenReady().then(async () => {
       if (_event.sender !== mainWindow?.webContents) return publicState();
       const selected = servers().find(server => server.id === update.selectedServerId);
       if (!selected || !isSelectableServer(selected)) throw new Error('Выберите сервер, поддерживаемый службой Temple Tunnel.');
-      return serviceSession.switchServer(selected.id, async () => {
+      await serviceSession.switchServer(selected.id, async () => {
         state.connectionStrategy = 'manual';
         state.selectedServerId = selected.id;
         const saved = subscriptions();
@@ -1511,8 +1503,8 @@ app.whenReady().then(async () => {
         if (active) { active.selectedServerId = selected.id; storeSubscriptions(saved); }
         await saveState();
         pushState();
-        return publicState();
       });
+      return publicState();
     }
     return editTunnelConfiguration(() => updateTunnelSettings(update))(_event);
   });
@@ -1525,6 +1517,8 @@ app.whenReady().then(async () => {
     if (tunnel.isTunnelActive()) {
       log('Отключение VPN запрошено кнопкой приложения.', 'disconnect');
       await tunnel.manualDisconnect();
+    } else if (state.connectionStrategy === 'manual') {
+      await tunnel.startManualConnection();
     } else {
       await tunnel.startTunnel();
     }

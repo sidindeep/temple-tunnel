@@ -37,7 +37,8 @@ function createServiceRuntime(root, createController = createTunnelController, s
       guardActive: tunnel.guardActive(), guardKnown: tunnel.guardKnown(),
       recovering, retryAt: tunnel.retryAt(), busy: busy || Boolean(connection),
       notice,
-      failure: state.status === 'error' || state.status === 'reconnecting' ? failure : undefined
+      failure: state.status === 'error' || state.status === 'reconnecting'
+        || (state.status === 'disconnected' && state.error) ? failure : undefined
     };
   }
 
@@ -127,7 +128,14 @@ function createServiceRuntime(root, createController = createTunnelController, s
       state.status = 'connecting';
       state.error = '';
     }
-    await tunnel.startTunnel();
+    if (state.connectionStrategy === 'manual') await startManualConnection();
+    else await tunnel.startTunnel();
+  }
+
+  async function startManualConnection(options) {
+    if (await tunnel.startManualConnection(options) !== false || closing) return;
+    sessionRequested = false;
+    await persist({ settings: state }, false);
   }
 
   function startConnection(run, failureCode = 'NETWORK_FAILED') {
@@ -223,9 +231,12 @@ function createServiceRuntime(root, createController = createTunnelController, s
       return undefined;
     }
     if (request.settings.killSwitch !== 'off') tunnel.validateGuardSettings(request.settings);
-    if (willConnect && state.status === 'connected' && request.serverId !== state.selectedServerId) {
+    let switchCheck;
+    const manualSwitch = willConnect && request.settings.connectionStrategy === 'manual' && request.serverId !== state.selectedServerId;
+    if (willConnect && !manualSwitch && state.status === 'connected' && request.serverId !== state.selectedServerId) {
       const selected = request.servers.find(item => item.id === request.serverId);
-      if (!await tunnel.verifyServerBeforeSwitch(selected)) return 'unreachable-server';
+      switchCheck = await tunnel.verifyServerBeforeSwitch(selected);
+      if (!switchCheck.ok) return 'unreachable-server';
     }
 
     await persist(request, willConnect);
@@ -248,7 +259,8 @@ function createServiceRuntime(root, createController = createTunnelController, s
       || JSON.stringify(profiles(previous.servers)) !== JSON.stringify(profiles(request.servers))
       || JSON.stringify(routes(previousSettings)) !== JSON.stringify(routes(request.settings))
       || (state.status !== 'connected' && previousSettings.connectionStrategy !== state.connectionStrategy))) {
-      await tunnel.startTunnel();
+      if (manualSwitch) await startManualConnection();
+      else await tunnel.startTunnel({ verifiedSwitch: switchCheck?.verifiedSwitch });
     } else if (!willConnect) {
       state.status = 'disconnected';
       failure = undefined;
@@ -335,13 +347,11 @@ function createServiceRuntime(root, createController = createTunnelController, s
         }
         if (selected.id !== state.selectedServerId) {
           const trace = tunnel.beginServerSwitch('вручную');
-          if (!await tunnel.verifyServerBeforeSwitch(selected)) {
-            return { version: VERSION, ok: false, error: 'unreachable-server' };
-          }
+          trace('Сервер выбран', tunnel.journalProfileLabel(selected.id, selected.transport));
           if (!servers.some(item => item.id === selected.id)) servers = [...servers.slice(0, MAX_SERVERS - 1), selected];
           state.selectedServerId = selected.id;
           state.connectionStrategy = 'manual';
-          await tunnel.startTunnel({ switchTrace: trace });
+          await startManualConnection({ switchTrace: trace });
         }
       } else {
         await disconnect();

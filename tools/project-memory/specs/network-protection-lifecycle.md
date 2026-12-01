@@ -187,12 +187,22 @@ Kill Switch режима «На сессию» снял фильтры. В пр�
 
 ## Server switching diagnostics
 
+- An explicit manual connection or server switch attempts the chosen profile
+  regardless of latency measurements. Use the existing selector for a
+  prepared profile and start a fresh tunnel otherwise. Verify protected
+  connectivity on the actual exit.
+- If the attempt fails, disconnect using the normal manual cleanup, keep
+  the target selected for retry, and show a connection failure. Release
+  session-only WFP protection and retain permanent protection. In Windows
+  service mode, clear the active recovery record so restarting the service
+  cannot resume the failed connection.
+
 - The manual server-selection handler and automatic failover scheduler start
   separate numbered traces in the existing sanitized journal. The clock is
   monotonic per attempt. Automatic elapsed time starts at detected failure.
-- The trace distinguishes preliminary validation, the existing WFP step,
-  selector response, verified protected connectivity, and completion. It
-  records hot-path ineligibility or failure leading to a full reconnect.
+- The trace distinguishes the WFP step, selector response, verified protected
+  connectivity, and completion. An unavailable selector can lead to a full
+  reconnect to the same target.
 - TUN names and the locally known WFP state are diagnostic context. A Windows
   snapshot is needed to verify adapter identity and filter replacement. The
   trace reads existing state without issuing additional WFP or exit-IP queries.
