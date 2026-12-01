@@ -294,26 +294,39 @@
           </section>
           <section class="panel journal-activity" aria-labelledby="journalActivityTitle">
             <div class="panel-heading">
-              <h2 id="journalActivityTitle">Последние 15 минут</h2>
+              <h2 id="journalActivityTitle">Сводка сбоев</h2>
               <div class="journal-actions">
                 <span id="journalActivityRange"></span>
-                <button id="exportJournalActivityButton" class="secondary" type="button">Экспорт 15 минут</button>
+                <button id="exportJournalActivityButton" class="secondary" type="button">Экспорт сводки</button>
               </div>
             </div>
             <p class="helper">Сбросы, отказы и тайм-ауты соединений sing-box за текущий запуск.</p>
             <p id="journalActivityExportStatus" class="helper" role="status" hidden></p>
             <p id="journalActivityStatus" class="helper" role="status">Загружаем сводку…</p>
-            <div id="journalActivityData" hidden>
+            <div class="journal-filters">
+              <label class="journal-filter" for="journalPeriod">
+                Период
+                <select id="journalPeriod">
+                  <option value="15">15 минут</option>
+                  <option value="30">30 минут</option>
+                  <option value="60">1 час</option>
+                  <option value="180">3 часа</option>
+                  <option value="360">6 часов</option>
+                  <option value="1440">24 часа</option>
+                </select>
+              </label>
               <label class="journal-filter" for="journalFailureFilter">
                 Тип сбоя
                 <select id="journalFailureFilter"><option value="all">Все типы</option></select>
               </label>
+            </div>
+            <div id="journalActivityData" hidden>
               <div class="journal-legend">
                 <span class="journal-legend-failures">Соединения со сбоями <strong id="journalActivityTotal">0</strong></span>
                 <span class="journal-legend-vpn">События VPN <strong id="journalVpnTotal">0</strong></span>
                 <span class="journal-legend-outage">Недоступность VPN <strong id="journalOutageDuration">0 с</strong></span>
               </div>
-              <ol id="journalTimeline" class="journal-timeline" aria-label="Поминутная шкала"></ol>
+              <ol id="journalTimeline" class="journal-timeline" aria-label="Шкала сбоев и событий VPN"></ol>
               <div id="journalOutageTrack" class="journal-outage-track" aria-hidden="true"></div>
               <div id="journalAxis" class="journal-axis" aria-hidden="true"></div>
               <details id="journalOutages" class="journal-events" hidden>

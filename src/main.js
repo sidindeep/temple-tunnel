@@ -318,8 +318,8 @@ function isSelectableServer(server) {
   return serviceSession ? isServiceServerSupported(server) : isSupportedTransport(server.transport);
 }
 
-async function readJournalActivity(filter) {
-  return serviceSession ? serviceSession.journal(filter) : journalActivity.snapshot(filter);
+async function readJournalActivity(filter, minutes) {
+  return serviceSession ? serviceSession.journal(filter, minutes) : journalActivity.snapshot(filter, minutes);
 }
 
 function dataFile() {
@@ -1533,7 +1533,7 @@ app.whenReady().then(async () => {
     else await setLocalTunnelEnabled(enabled);
     return publicState();
   });
-  ipcMain.handle('logs:activity', (_event, filter) => readJournalActivity(filter));
+  ipcMain.handle('logs:activity', (_event, filter, minutes) => readJournalActivity(filter, minutes));
   ipcMain.handle('logs:recent', async (event) => {
     if (event.sender !== mainWindow?.webContents || !serviceSession) return [];
     try {
@@ -1551,12 +1551,12 @@ app.whenReady().then(async () => {
     return serviceSession ? serviceSession.connections() : tunnel.activeConnections();
   });
   ipcMain.handle('logs:preview-route', async (event, request) => event.sender === mainWindow?.webContents ? (serviceSession ? serviceSession.preview(request) : tunnel.routePreview(request)) : { status: 'inactive' });
-  ipcMain.handle('logs:export-activity', async (_event, filter) => {
-    const activity = await readJournalActivity(filter);
+  ipcMain.handle('logs:export-activity', async (_event, filter, minutes) => {
+    const activity = await readJournalActivity(filter, minutes);
     const filenameTime = new Date(activity.end).toISOString().slice(0, 19).replace(/:/g, '-');
     return saveJournalText({
-      title: 'Экспорт сводки за последние 15 минут',
-      defaultPath: `Temple-Tunnel-15min-${filenameTime}Z.txt`,
+      title: 'Экспорт сводки сбоев',
+      defaultPath: `Temple-Tunnel-${activity.minutes ?? 15}min-${filenameTime}Z.txt`,
       readText: () => formatJournalActivity(activity)
     });
   });

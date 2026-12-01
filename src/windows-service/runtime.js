@@ -306,7 +306,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
     }
     if (request.command === 'read-log') return success(logExport.read(request.id, request.offset));
     if (request.command === 'journal') {
-      const activity = journalActivity.snapshot(request.filter);
+      const activity = journalActivity.snapshot(request.filter, request.minutes);
       const groups = [activity.blocks, activity.events, activity.outages];
       while (Buffer.byteLength(JSON.stringify(activity)) > MAX_FRAME - 128) {
         const group = groups.reduce((largest, entries) => entries.length > largest.length ? entries : largest, activity.rows);

@@ -242,7 +242,7 @@ function normalizeRequest(raw) {
     }
     case 'diagnostic-poll':
     case 'diagnostic-stop': return { command: request.command, id: serverId(request.id) };
-    case 'journal': return { command: request.command, filter: request.filter };
+    case 'journal': return { command: request.command, filter: request.filter, minutes: request.minutes };
     case 'read-log': return { command: request.command, id: serverId(request.id), offset: integer(MAX_LOG_BYTES)(request.offset) };
     case 'preview': {
       const { destination, address, application, protocol, port } = object(request.input);

@@ -276,8 +276,10 @@ test('service journal returns the filtered activity snapshot without raw connect
   const { runtime } = controllerFixture();
   await runtime.initialize();
   await runtime.dispatch(connect());
-  const activity = (await runtime.dispatch(request('journal', { filter: 'timeout' }))).result;
+  const activity = (await runtime.dispatch(request('journal', { filter: 'timeout', minutes: 1440 }))).result;
   assert.equal(activity.filter, 'timeout');
+  assert.equal(activity.minutes, 1440);
+  assert.equal(activity.buckets.length, 24);
   assert.equal(activity.events.length, 1);
   assert.equal(activity.buckets.reduce((total, bucket) => total + bucket.vpnEvents, 0), 1);
   assert.doesNotMatch(JSON.stringify(activity), /Connected to private server/);

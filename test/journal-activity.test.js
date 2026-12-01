@@ -48,6 +48,34 @@ test('the latest classified failure determines the filter and export without dou
   assert.doesNotMatch(exported, /Chat\.exe/);
 });
 
+test('opening the short summary keeps older failures, events and outages available for longer periods', () => {
+  let now = 2 * 24 * 60 * 60_000;
+  const activity = createJournalActivity(() => now);
+  activity.recordFailure({ application: 'Browser.exe', route: 'vpn' }, 'timeout');
+  activity.recordBlock({ application: 'Browser.exe', protocol: 'tcp' });
+  activity.recordVpn('outage-confirmed');
+  now += 60_000;
+  activity.recordVpn('recovered');
+  now += 20 * 60_000;
+  assert.equal(activity.snapshot().total, 0);
+  assert.equal(activity.snapshot('all', 17).minutes, 15);
+
+  const report = activity.snapshot('timeout', 30);
+  assert.equal(report.total, 1);
+  assert.equal(report.blocks.length, 1);
+  assert.equal(report.events.length, 2);
+  assert.equal(report.outageInWindow, '1 мин');
+  assert.equal(report.buckets[1].from - report.start, 120_000);
+  assert.match(formatJournalActivity(report), /Browser\.exe\t0\t1\t0\t1/);
+
+  const day = activity.snapshot('all', 1440);
+  assert.equal(day.buckets.length, 24);
+  assert.equal(day.total, 1);
+  now += 24 * 60 * 60_000;
+  const expired = activity.snapshot('all', 1440);
+  assert.equal(expired.total + expired.events.length + expired.outages.length + expired.blocks.length, 0);
+});
+
 test('only confirmed outages count towards downtime and repeated signals share the same interval', () => {
   let now = 1_800_000;
   const activity = createJournalActivity(() => now);

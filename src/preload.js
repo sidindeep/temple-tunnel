@@ -36,11 +36,11 @@ contextBridge.exposeInMainWorld('temple', {
   removeDirectRoute: (domain) => ipcRenderer.invoke('routing:remove-direct', domain),
   toggleTunnel: () => ipcRenderer.invoke('tunnel:toggle'),
   setTunnelEnabled: enabled => ipcRenderer.invoke('tunnel:set-enabled', enabled),
-  getJournalActivity: (filter) => ipcRenderer.invoke('logs:activity', filter),
+  getJournalActivity: (filter, minutes) => ipcRenderer.invoke('logs:activity', filter, minutes),
   getRecentLogs: () => ipcRenderer.invoke('logs:recent'),
   getActiveConnections: () => ipcRenderer.invoke('logs:connections'),
   previewRoute: (request) => ipcRenderer.invoke('logs:preview-route', request),
-  exportJournalActivity: (filter) => ipcRenderer.invoke('logs:export-activity', filter),
+  exportJournalActivity: (filter, minutes) => ipcRenderer.invoke('logs:export-activity', filter, minutes),
   openLogs: () => ipcRenderer.invoke('logs:open'),
   exportLogs: () => ipcRenderer.invoke('logs:export'),
   onStateChanged: (callback) => ipcRenderer.on('state:changed', (_event, value) => callback(value))

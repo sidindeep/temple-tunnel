@@ -627,11 +627,14 @@ async function refreshActiveConnections() {
   } finally { activeConnectionsPending = false; }
 }
 
-function renderJournalActivity(activity) {
+function renderJournalActivity(activity, requestedMinutes) {
   const byId = id => document.getElementById(id);
   const start = journalMinuteTime.format(activity.start);
   const end = journalMinuteTime.format(activity.end);
-  byId('journalActivityRange').textContent = `${start}–${end}`;
+  const crossesMidnight = new Date(activity.start).toDateString() !== new Date(activity.end).toDateString();
+  const detailTime = crossesMidnight ? journalDatedTime : journalEventTime;
+  const rangeTime = crossesMidnight ? journalDatedTime : journalMinuteTime;
+  byId('journalActivityRange').textContent = `${rangeTime.format(activity.start)}–${rangeTime.format(activity.end)}`;
   byId('journalActivityTotal').textContent = journalNumber.format(activity.total);
   byId('journalVpnTotal').textContent = journalNumber.format(activity.events.length);
   const filter = byId('journalFailureFilter');
@@ -645,8 +648,10 @@ function renderJournalActivity(activity) {
   }
 
   const peak = Math.max(1, ...activity.buckets.map(bucket => bucket.failures));
-  byId('journalTimeline').replaceChildren(...activity.buckets.map(bucket => {
-    const time = journalEventTime.format(bucket.from);
+  const timeline = byId('journalTimeline');
+  timeline.style.setProperty('--journal-buckets', activity.buckets.length);
+  timeline.replaceChildren(...activity.buckets.map((bucket, index) => {
+    const time = `${detailTime.format(bucket.from)}–${detailTime.format(activity.buckets[index + 1]?.from ?? activity.end)}`;
     const label = `${time} · Соединения со сбоями: ${bucket.failures}. События VPN: ${bucket.vpnEvents}.`;
     const minute = textNode('li', 'journal-minute', '');
     minute.title = label;
@@ -660,8 +665,9 @@ function renderJournalActivity(activity) {
     minute.append(bar, marker);
     return minute;
   }));
-  byId('journalAxis').replaceChildren(...[start, journalMinuteTime.format(activity.buckets[5].from),
-    journalMinuteTime.format(activity.buckets[10].from), end].map(label => textNode('span', '', label)));
+  const third = (activity.end - activity.start) / 3;
+  byId('journalAxis').replaceChildren(...[start, journalMinuteTime.format(activity.start + third),
+    journalMinuteTime.format(activity.start + 2 * third), end].map(label => textNode('span', '', label)));
   byId('journalOutageDuration').textContent = activity.outageInWindow;
   const position = time => 100 * (time - activity.start) / (activity.end - activity.start);
   byId('journalOutageTrack').replaceChildren(...activity.outages.map(outage => {
@@ -672,8 +678,8 @@ function renderJournalActivity(activity) {
     return segment;
   }));
   byId('journalOutageList').replaceChildren(...activity.outages.slice().reverse().map(outage => {
-    const begin = (outage.start < activity.start ? journalDatedTime : journalEventTime).format(outage.start);
-    const interval = outage.end === null ? `С ${begin}` : `${begin}–${journalEventTime.format(outage.end)}`;
+    const begin = (outage.start < activity.start ? journalDatedTime : detailTime).format(outage.start);
+    const interval = outage.end === null ? `С ${begin}` : `${begin}–${detailTime.format(outage.end)}`;
     const item = document.createElement('li');
     item.className = 'journal-outage-details';
     item.append(textNode('span', '', interval), textNode('span', '', `${outage.duration} · ${outage.label}`));
@@ -682,7 +688,7 @@ function renderJournalActivity(activity) {
   byId('journalOutages').hidden = !activity.outages.length;
   byId('journalEventList').replaceChildren(...activity.events.slice().reverse().map(event => {
     const item = document.createElement('li');
-    const time = textNode('time', '', journalEventTime.format(event.at));
+    const time = textNode('time', '', detailTime.format(event.at));
     time.dateTime = new Date(event.at).toISOString();
     item.append(time, textNode('span', '', event.label));
     return item;
@@ -693,7 +699,7 @@ function renderJournalActivity(activity) {
   byId('journalBlockCount').textContent = journalNumber.format(blocks.length);
   byId('journalBlockList').replaceChildren(...blocks.slice().reverse().map(block => {
     const item = document.createElement('li');
-    const time = textNode('time', '', journalEventTime.format(block.at));
+    const time = textNode('time', '', detailTime.format(block.at));
     time.dateTime = new Date(block.at).toISOString();
     const protocol = block.protocol ? ` · ${block.protocol.toUpperCase()}` : '';
     const number = block.ruleNumber ? ` №${block.ruleNumber}` : '';
@@ -715,26 +721,34 @@ function renderJournalActivity(activity) {
     : 'Сбоев выбранного типа за этот период нет.';
   byId('journalActivityEmpty').hidden = Boolean(activity.rows.length);
   const status = byId('journalActivityStatus');
-  status.textContent = activity.partial ? 'Часть событий не поместилась в сводку.' : '';
-  status.hidden = !activity.partial;
+  const notices = [];
+  if ((activity.minutes ?? 15) !== requestedMinutes) notices.push('Текущая версия службы показывает только 15 минут.');
+  if (activity.observedSince > activity.start) notices.push(`Наблюдение с ${detailTime.format(activity.observedSince)}.`);
+  if (activity.partial) notices.push('Часть записей за этот период недоступна из-за лимита хранения.');
+  const message = notices.join(' ');
+  if (status.textContent !== message) status.textContent = message;
+  status.hidden = !message;
   byId('journalActivityData').hidden = false;
 }
 
 async function refreshJournalActivity() {
   if (journalActivityPending || !elements.pages.logs.classList.contains('active')) return;
   const selector = document.getElementById('journalFailureFilter');
+  const period = document.getElementById('journalPeriod');
   const filter = selector.value;
+  const minutes = Number(period.value);
+  const selectionChanged = () => filter !== selector.value || minutes !== Number(period.value);
   journalActivityPending = true;
   try {
-    const activity = await window.temple.getJournalActivity(filter);
-    if (filter === selector.value && elements.pages.logs.classList.contains('active')) renderJournalActivity(activity);
+    const activity = await window.temple.getJournalActivity(filter, minutes);
+    if (!selectionChanged() && elements.pages.logs.classList.contains('active')) renderJournalActivity(activity, minutes);
   } catch {
     const status = document.getElementById('journalActivityStatus');
     status.textContent = 'Не удалось обновить сводку. Повторим автоматически.';
     status.hidden = false;
   } finally {
     journalActivityPending = false;
-    if (filter !== selector.value) void refreshJournalActivity();
+    if (selectionChanged()) void refreshJournalActivity();
   }
 }
 
@@ -1061,6 +1075,7 @@ document.getElementById('cancelReconnectButton').addEventListener('click', () =>
 elements.restoreBackupButton.addEventListener('click', () => run(() => window.temple.restoreSettingsBackup()));
 document.getElementById('openLogsButton').addEventListener('click', () => window.temple.openLogs());
 document.getElementById('journalFailureFilter').addEventListener('change', () => void refreshJournalActivity());
+document.getElementById('journalPeriod').addEventListener('change', () => void refreshJournalActivity());
 document.getElementById('routePreviewForm').addEventListener('submit', event => void submitRoutePreview(event));
 document.getElementById('routePreviewForm').addEventListener('input', () => showRoutePreview(''));
 document.getElementById('routePreviewApplication').addEventListener('focus', refreshRoutePreviewApplications);
@@ -1073,7 +1088,8 @@ document.getElementById('exportJournalActivityButton').addEventListener('click',
   button.disabled = true;
   try {
     const filter = document.getElementById('journalFailureFilter').value;
-    if (!await window.temple.exportJournalActivity(filter)) return;
+    const minutes = Number(document.getElementById('journalPeriod').value);
+    if (!await window.temple.exportJournalActivity(filter, minutes)) return;
     status.textContent = 'Сводка сохранена.';
     status.hidden = false;
   } catch {
