@@ -3,7 +3,8 @@ let editingSubscriptionId = '';
 let subscriptionRequestInFlight = false;
 let subscriptionRefreshInFlight = false;
 let pingRequestInFlight = false;
-let powerStopInFlight = false;
+let pendingPower;
+let powerQueue = Promise.resolve();
 let lastLogText = '';
 let journalActivityPending = false;
 let activeConnectionsPending = false;
@@ -771,6 +772,7 @@ async function updateSessionTelemetry() {
 }
 
 function renderStatus(state) {
+  if (pendingPower) state = { ...state, status: pendingPower.enabled ? 'connecting' : 'disconnecting', canReleaseServiceGuard: false };
   const labels = {
     disconnected: 'Не подключено',
     connecting: 'Подключение…',
@@ -779,14 +781,15 @@ function renderStatus(state) {
     disconnecting: 'Отключение…',
     error: 'Ошибка'
   };
-  const connectionActive = state.canReleaseServiceGuard || ['connecting', 'connected', 'reconnecting'].includes(state.status);
+  const connectionActive = state.canReleaseServiceGuard || ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(state.status);
   const selectedServer = state.servers.find((server) => server.id === state.selectedServerId && server.supported);
   const missingSelectedApps = state.mode === 'selected' && state.applications.length === 0;
   const cannotConnect = !connectionActive && (!selectedServer || missingSelectedApps);
   const powerLabels = {
     connecting: 'Отменить подключение',
     connected: 'Отключить VPN',
-    reconnecting: 'Остановить переподключение'
+    reconnecting: 'Остановить переподключение',
+    disconnecting: 'Подключить VPN'
   };
   const powerLabel = (state.canReleaseServiceGuard ? 'Отключить VPN' : powerLabels[state.status])
     || (missingSelectedApps ? 'Сначала выберите приложение' : !selectedServer ? 'Сначала выберите сервер' : 'Подключить VPN');
@@ -794,8 +797,8 @@ function renderStatus(state) {
   elements.statusBadge.querySelector('span').textContent = labels[state.status] || state.status;
   for (const button of [elements.powerButton]) {
     button.classList.toggle('on', state.status === 'connected');
-    button.classList.toggle('busy', ['connecting','reconnecting','disconnecting'].includes(state.status));
-    button.disabled = powerStopInFlight || cannotConnect;
+    button.classList.toggle('busy', ['connecting', 'reconnecting'].includes(state.status));
+    button.disabled = cannotConnect;
     button.title = powerLabel;
     button.setAttribute('aria-label', powerLabel);
     button.setAttribute('aria-pressed', String(state.status === 'connected'));
@@ -923,8 +926,8 @@ function render(state) {
   renderRetryCountdown();
   elements.cancelReconnectButton.hidden = !state.recovering;
   elements.restoreBackupButton.hidden = !(state.storageReadOnly && state.storageBackupAvailable);
-  elements.errorBanner.hidden = !state.error;
-  elements.errorBanner.textContent = state.error || '';
+  elements.errorBanner.hidden = Boolean(pendingPower) || !state.error;
+  elements.errorBanner.textContent = pendingPower ? '' : (state.error || '');
   const pingRefreshing = pingRequestInFlight || state.servers.some((server) => server.latencyStatus === 'measuring');
   elements.refreshButton.disabled = !state.servers.length
     || pingRefreshing || speedBusy || googleRegionBusy
@@ -1015,29 +1018,29 @@ elements.refreshSubscriptionButton.addEventListener('click', async () => {
     updateSubscriptionControls();
   }
 });
-elements.powerButton.addEventListener('click', async () => {
-  if (currentState.canReleaseServiceGuard) {
-    await run(() => window.temple.cancelRecovery());
-    return;
-  }
-  const shouldStop = ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(currentState.status);
-  if (!shouldStop) {
-    await run(() => window.temple.toggleTunnel());
-    return;
-  }
-  if (powerStopInFlight) return;
-  powerStopInFlight = true;
-  render({ ...currentState, status: 'disconnected', error: '', warning: '', recovering: false });
-  try {
-    const result = await window.temple.toggleTunnel();
-    if (result) render(result);
-  } catch (error) {
-    elements.errorBanner.hidden = false;
-    elements.errorBanner.textContent = error.message || String(error);
-  } finally {
-    powerStopInFlight = false;
-    render(currentState);
-  }
+elements.powerButton.addEventListener('click', () => {
+  if (!currentState) return;
+  const active = pendingPower?.enabled ?? (currentState.canReleaseServiceGuard
+    || ['connecting', 'connected', 'reconnecting'].includes(currentState.status));
+  const request = { enabled: !active };
+  pendingPower = request;
+  renderStatus(currentState);
+  elements.errorBanner.hidden = true;
+  powerQueue = powerQueue.then(async () => {
+    try {
+      const result = await window.temple.setTunnelEnabled(request.enabled);
+      if (pendingPower !== request) return;
+      pendingPower = undefined;
+      render(result);
+    } catch (error) {
+      if (pendingPower !== request) return;
+      pendingPower = undefined;
+      renderStatus(currentState);
+      elements.errorBanner.hidden = false;
+      elements.errorBanner.textContent = error.message || String(error);
+    }
+  });
+  return powerQueue;
 });
 document.getElementById('cancelReconnectButton').addEventListener('click', () => run(() => window.temple.cancelRecovery()));
 elements.restoreBackupButton.addEventListener('click', () => run(() => window.temple.restoreSettingsBackup()));

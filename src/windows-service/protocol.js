@@ -223,7 +223,8 @@ function normalizeRequest(raw) {
   const request = object(raw);
   if (request.version !== VERSION || !COMMANDS.has(request.command)) throw invalid();
   switch (request.command) {
-    case 'connect': return { command: request.command, ...normalizeConnect(request) };
+    case 'connect': return { command: request.command, ...normalizeConnect(request),
+      ...(request.defer === undefined ? {} : { defer: boolean(request.defer) }) };
     case 'configure': return { command: request.command, ...normalizeConnect(request, false),
       background: request.background === undefined ? false : boolean(request.background) };
     case 'switch': {

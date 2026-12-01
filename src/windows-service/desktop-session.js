@@ -23,6 +23,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
   let pending;
   let closed = false;
   let commandPending = false;
+  let commandFinished;
   const latencies = new Map();
   let pingController;
 
@@ -79,12 +80,18 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
   async function exclusive(action) {
     if (closed || commandPending) throw new Error('Дождитесь завершения текущей команды.');
     commandPending = true;
+    let release;
+    commandFinished = new Promise(resolve => { release = resolve; });
     try {
       await pending;
       const current = await send('status');
       apply(current);
       return await action(current);
-    } finally { commandPending = false; }
+    } finally {
+      commandPending = false;
+      commandFinished = undefined;
+      release();
+    }
   }
 
   function change(action) {
@@ -137,6 +144,19 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
       const next = configuration();
       if (!next.serverId) throw new Error('Выберите сервер, поддерживаемый службой Temple Tunnel.');
       return send('connect', next);
+    });
+  }
+
+  async function setEnabled(enabled) {
+    while (commandFinished) await commandFinished;
+    return change(snapshot => {
+      if (!enabled) {
+        return snapshot.status === 'disconnected' && !snapshot.guardActive ? snapshot : send('disconnect');
+      }
+      if (!canSelectWithoutSwitch(snapshot)) return snapshot;
+      const next = configuration();
+      if (!next.serverId) throw new Error('Выберите сервер, поддерживаемый службой Temple Tunnel.');
+      return send('connect', { ...next, defer: true });
     });
   }
 
@@ -212,7 +232,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
   }
 
   return {
-    refresh, toggle, editConfiguration, withIdleServiceForUpdate,
+    refresh, toggle, setEnabled, editConfiguration, withIdleServiceForUpdate,
     disconnect: () => change(() => send('disconnect')),
     switchServer: (serverId, saveSelection = () => {}) => exclusive(async snapshot => {
       if (snapshot.status === 'connected') {

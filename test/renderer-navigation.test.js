@@ -70,7 +70,7 @@ async function fixture(overrides = {}) {
       state = { ...state, servers: state.servers.map(server => server.id === serverId ? { ...server, favorite } : server) };
       return state;
     },
-    toggleTunnel: async () => { calls.push('power'); return state; },
+    setTunnelEnabled: async () => { calls.push('power'); return state; },
     pingServers: async () => { calls.push('ping'); return state; },
     openProcessPicker: async () => { calls.push('process-picker'); },
     addDirectRoute: async domain => {
@@ -98,7 +98,7 @@ async function fixture(overrides = {}) {
     document, window: { temple }, setInterval() {}, console
   });
   await new Promise(resolve => setImmediate(resolve));
-  return { nodes, nav, calls, update: patch => { state = { ...state, ...patch }; changed(state); } };
+  return { nodes, nav, calls, snapshot: () => state, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
 
 test('subscription card shows remaining quota and paste fills a masked field without submitting', async () => {
@@ -304,6 +304,45 @@ test('home controls share connection actions, mode validation and state updates'
   update({ status: 'error', error: 'Test failure', servers: [] });
   assert.equal(nodes.get('errorBanner').hidden, false);
   assert.match(nodes.get('homeEmptyServers').textContent, /Добавьте подписку/);
+});
+
+test('power animates immediately, accepts cancellation and ignores acknowledgements of earlier clicks', async () => {
+  const commands = [];
+  const deferred = [];
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const { nodes, update, snapshot } = await fixture({
+    setTunnelEnabled(enabled) {
+      commands.push(enabled);
+      return new Promise(resolve => deferred.push(resolve));
+    }
+  });
+  const button = nodes.get('homePowerButton');
+  const status = nodes.get('homeConnectionStatus');
+  const first = button.click();
+  assert.equal(button.classList.contains('busy'), true);
+  assert.equal(status.textContent, 'Подключение…');
+  const second = button.click();
+  assert.equal(button.classList.contains('busy'), false);
+  assert.equal(button.disabled, false);
+  const third = button.click();
+  assert.equal(button.classList.contains('busy'), true);
+
+  await nextTurn();
+  assert.deepEqual(commands, [true]);
+  update({ status: 'disconnected', error: 'Superseded connection' });
+  assert.equal(status.textContent, 'Подключение…');
+  assert.equal(nodes.get('errorBanner').hidden, true);
+  deferred.shift()({ ...snapshot(), status: 'connected', error: '' });
+  await first;
+  assert.deepEqual(commands, [true, false]);
+  assert.equal(status.textContent, 'Подключение…');
+  deferred.shift()({ ...snapshot(), status: 'disconnected', error: '' });
+  await second;
+  assert.deepEqual(commands, [true, false, true]);
+  deferred.shift()({ ...snapshot(), status: 'connecting', error: '' });
+  await third;
+  update({ status: 'connected', error: '' });
+  assert.equal(status.textContent, 'Подключено');
 });
 
 test('process button opens a separate picker window', async () => {

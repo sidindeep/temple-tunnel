@@ -217,6 +217,47 @@ const serviceSession = serviceMode ? createDesktopServiceSession(createServiceCl
   installedService?.name || integratedService?.name || process.argv.find(argument => argument.startsWith('--windows-service-name='))?.split('=')[1]
 ), { getState: () => state, getServers: () => servers(), pushState: () => pushState(), notify: showConnectionNotice }) : undefined;
 let serviceStatusTimer;
+let localPowerAttempt;
+
+function scheduleServiceRefresh() {
+  clearTimeout(serviceStatusTimer);
+  const interval = ['connecting', 'reconnecting', 'disconnecting'].includes(state.status) ? 250 : 2500;
+  const timer = setTimeout(async () => {
+    await serviceSession.refresh();
+    if (serviceStatusTimer === timer) scheduleServiceRefresh();
+  }, interval);
+  serviceStatusTimer = timer;
+  timer.unref?.();
+}
+
+async function setLocalTunnelEnabled(enabled) {
+  if (!enabled) {
+    const attempt = localPowerAttempt;
+    localPowerAttempt = undefined;
+    if (attempt || tunnel.isTunnelActive()) {
+      log('Отключение VPN запрошено кнопкой приложения.', 'disconnect');
+      await tunnel.manualDisconnect();
+      await attempt?.done;
+    }
+    return;
+  }
+  if (localPowerAttempt || tunnel.isTunnelActive()) return;
+  const attempt = {};
+  localPowerAttempt = attempt;
+  state.status = 'connecting';
+  state.error = '';
+  attempt.done = tunnel.startTunnel().catch(error => {
+    if (localPowerAttempt === attempt && state.status !== 'error') {
+      state.status = 'error';
+      state.error = error.message;
+    }
+  }).finally(() => {
+    if (localPowerAttempt !== attempt) return;
+    localPowerAttempt = undefined;
+    pushState();
+  });
+  pushState();
+}
 
 function readIntegratedService() {
   const fs = require('node:fs');
@@ -620,7 +661,7 @@ function publicState() {
     ipv6Policy: state.ipv6Policy, dnsPolicy: state.dnsPolicy,
     mode: state.mode,
     russianSitesViaVpn: state.russianSitesViaVpn !== false,
-    status: state.status,
+    status: localPowerAttempt && state.status === 'disconnected' ? 'connecting' : state.status,
     error: state.error,
     warning: serviceSession?.warning() || state.warning,
     canReleaseServiceGuard: serviceSession?.canReleaseGuard() || false,
@@ -1484,6 +1525,15 @@ app.whenReady().then(async () => {
     }
     return publicState();
   });
+  ipcMain.handle('tunnel:set-enabled', async (event, enabled) => {
+    if (event.sender !== mainWindow?.webContents || typeof enabled !== 'boolean') return publicState();
+    if (serviceSession) {
+      await serviceSession.setEnabled(enabled);
+      scheduleServiceRefresh();
+    }
+    else await setLocalTunnelEnabled(enabled);
+    return publicState();
+  });
   ipcMain.handle('logs:activity', (_event, filter) => readJournalActivity(filter));
   ipcMain.handle('logs:connections', async (event) => {
     if (event.sender !== mainWindow?.webContents) return { status: 'inactive' };
@@ -1537,8 +1587,7 @@ app.whenReady().then(async () => {
   subscriptionTimer = setInterval(() => void autoRefreshSubscription(), 60 * 60 * 1000);
   subscriptionTimer.unref?.();
   if (serviceSession) {
-    serviceStatusTimer = setInterval(() => void serviceSession.refresh(), 2500);
-    serviceStatusTimer.unref?.();
+    scheduleServiceRefresh();
   } else {
     void refreshRussianRules();
     tunnel.startMonitoring();
@@ -1559,7 +1608,8 @@ app.on('before-quit', (event) => {
         speedTestController?.abort();
         googleRegionController?.abort();
       }
-      clearInterval(serviceStatusTimer);
+      clearTimeout(serviceStatusTimer);
+      serviceStatusTimer = undefined;
       const pending = serviceSession ? Promise.resolve() : tunnel.beginShutdown();
       log('Завершение приложения.');
       pending.then(async () => {

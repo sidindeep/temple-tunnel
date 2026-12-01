@@ -35,6 +35,7 @@ contextBridge.exposeInMainWorld('temple', {
   addDirectRoute: (domain) => ipcRenderer.invoke('routing:add-direct', domain),
   removeDirectRoute: (domain) => ipcRenderer.invoke('routing:remove-direct', domain),
   toggleTunnel: () => ipcRenderer.invoke('tunnel:toggle'),
+  setTunnelEnabled: enabled => ipcRenderer.invoke('tunnel:set-enabled', enabled),
   getJournalActivity: (filter) => ipcRenderer.invoke('logs:activity', filter),
   getActiveConnections: () => ipcRenderer.invoke('logs:connections'),
   previewRoute: (request) => ipcRenderer.invoke('logs:preview-route', request),

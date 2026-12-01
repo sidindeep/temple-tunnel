@@ -26,14 +26,16 @@ function createServiceRuntime(root, createController = createTunnelController, s
   let guardUnavailable;
   let cachedRulePaths;
   let notice;
+  let connection;
 
   function status() {
     const recovering = tunnel.recovering() || (busy && state.status === 'reconnecting');
+    const connecting = connection && !connection.cancelled && (!connection.started || state.status === 'disconnected');
     return {
-      status: recovering && state.status === 'disconnected' ? 'reconnecting' : state.status,
+      status: connecting ? 'connecting' : recovering && state.status === 'disconnected' ? 'reconnecting' : state.status,
       serverId: state.selectedServerId, killSwitch: state.killSwitch,
       guardActive: tunnel.guardActive(), guardKnown: tunnel.guardKnown(),
-      recovering, retryAt: tunnel.retryAt(), busy,
+      recovering, retryAt: tunnel.retryAt(), busy: busy || Boolean(connection),
       notice,
       failure: state.status === 'error' || state.status === 'reconnecting' ? failure : undefined
     };
@@ -109,11 +111,48 @@ function createServiceRuntime(root, createController = createTunnelController, s
     failure = code;
   }
 
-  async function resume() {
-    busy = true;
-    try { await tunnel.startTunnel(); }
-    catch { recoveryError('SESSION_RECOVERY_FAILED'); }
-    finally { busy = false; }
+  async function connect(request, attempt) {
+    closing = false;
+    try { await persist(request, true); }
+    catch {
+      if (!attempt?.cancelled) recoveryError('SESSION_PERSIST_FAILED');
+      throw new Error('Не удалось сохранить состояние сессии.');
+    }
+    if (closing || attempt?.cancelled) return;
+    failure = undefined;
+    sessionRequested = true;
+    loadSession(request);
+    if (attempt) {
+      attempt.started = true;
+      state.status = 'connecting';
+      state.error = '';
+    }
+    await tunnel.startTunnel();
+  }
+
+  function startConnection(run, failureCode = 'NETWORK_FAILED') {
+    const attempt = { cancelled: false, started: false };
+    connection = attempt;
+    attempt.done = run(attempt).catch(() => {
+      if (!attempt.cancelled && state.status !== 'error') recoveryError(failureCode);
+    }).finally(() => { if (connection === attempt) connection = undefined; });
+  }
+
+  async function disconnect() {
+    closing = true;
+    const attempt = connection;
+    if (attempt) attempt.cancelled = true;
+    try { await persist({ settings: state }, false); }
+    catch (error) {
+      closing = false;
+      if (attempt) attempt.cancelled = false;
+      throw error;
+    }
+    await tunnel.manualDisconnect();
+    await attempt?.done;
+    sessionRequested = false;
+    servers = [];
+    if (state.killSwitch === 'session') state.killSwitch = 'off';
   }
 
   async function initialize() {
@@ -150,7 +189,12 @@ function createServiceRuntime(root, createController = createTunnelController, s
       if (restored.command === 'connect') {
         sessionRequested = true;
         state.status = 'reconnecting';
-        setImmediate(() => { if (!closing) void resume(); });
+        setImmediate(() => {
+          if (!closing) startConnection(attempt => {
+            attempt.started = true;
+            return tunnel.startTunnel();
+          }, 'SESSION_RECOVERY_FAILED');
+        });
       } else if (!tunnel.guardActive()) {
         try { await tunnel.applyGuardSettings(state, false); }
         catch { recoveryError('SESSION_RECOVERY_FAILED'); }
@@ -220,12 +264,12 @@ function createServiceRuntime(root, createController = createTunnelController, s
     const success = result => ({ version: VERSION, ok: true, result });
     if (request.command === 'status') return success(status());
     if (request.command === 'update-ready') {
-      if (busy || tunnel.isTunnelActive() || !['disconnected', 'error'].includes(state.status) || state.killSwitch === 'always'
+      if (busy || connection || tunnel.isTunnelActive() || !['disconnected', 'error'].includes(state.status) || state.killSwitch === 'always'
         || tunnel.recovering() || guardUnavailable) return success(false);
       try {
         const guard = await tunnel.inspectGuard();
         const templeAdapters = Object.keys(os.networkInterfaces()).some(name => /^temple-tun-/i.test(name));
-        return success(guard === false && !templeAdapters && !busy && !tunnel.isTunnelActive());
+        return success(guard === false && !templeAdapters && !busy && !connection && !tunnel.isTunnelActive());
       } catch { return success(false); }
     }
     if (request.command === 'connections') return success(await tunnel.activeConnections());
@@ -254,7 +298,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
     if (request.command === 'diagnostic-poll') return success(diagnostics.poll(request.id));
     if (request.command === 'diagnostic-stop') { void diagnostics.stop(request.id); return success(true); }
     if (guardUnavailable) return { version: VERSION, ok: false, error: 'operation-failed', result: status() };
-    if (busy) return { version: VERSION, ok: false, error: 'busy' };
+    if (busy || (connection && request.command !== 'disconnect')) return { version: VERSION, ok: false, error: 'busy' };
     if (request.command === 'probe-start' || request.command === 'ping-start') {
       const ticket = request.command === 'probe-start'
         ? diagnostics.startProbe(request.server, request.timeoutMs) : diagnostics.startPing(request.servers);
@@ -266,17 +310,8 @@ function createServiceRuntime(root, createController = createTunnelController, s
         if (tunnel.isTunnelActive() || (tunnel.guardActive() && (state.killSwitch !== 'always' || request.settings.killSwitch !== 'always'))) {
           return { version: VERSION, ok: false, error: 'disconnect-first' };
         }
-        closing = false;
-        try { await persist(request, true); }
-        catch {
-          recoveryError('SESSION_PERSIST_FAILED');
-          throw new Error('Не удалось сохранить состояние сессии.');
-        }
-        if (closing) return success(status());
-        failure = undefined;
-        sessionRequested = true;
-        loadSession(request);
-        await tunnel.startTunnel();
+        if (request.defer) startConnection(attempt => connect(request, attempt));
+        else await connect(request);
       } else if (request.command === 'configure') {
         const reason = await configure(request);
         if (reason) return { version: VERSION, ok: false, error: reason, result: status() };
@@ -296,16 +331,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
           await tunnel.startTunnel({ switchTrace: trace });
         }
       } else {
-        closing = true;
-        try { await persist({ settings: state }, false); }
-        catch (error) {
-          closing = false;
-          throw error;
-        }
-        await tunnel.manualDisconnect();
-        sessionRequested = false;
-        servers = [];
-        if (state.killSwitch === 'session') state.killSwitch = 'off';
+        await disconnect();
       }
       return success({ ...status(), busy: false });
     } catch {
@@ -320,6 +346,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
     if (guardUnavailable) return fileLog?.flush();
     await persist({ settings: state }, false);
     await tunnel.beginShutdown();
+    await connection?.done;
     await tunnel.shutdown();
     await diagnostics.stop();
     tunnel.finishShutdown();

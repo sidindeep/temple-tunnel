@@ -60,13 +60,22 @@ test('service preserves supported XHTTP extra, including split TLS downloads', (
   assert.deepEqual(normalizeRequest(raw).servers[0].xhttpExtra, profile.xhttpExtra);
 });
 
-function controllerFixture({ occupied = false, foreign = false, stored = null } = {}) {
+function controllerFixture({ occupied = false, foreign = false, stored = null, holdFirstStart = false, beforeFirstSave } = {}) {
   const actions = [];
   let guardActive = occupied;
+  let releaseStart;
   const store = {
     async owner() { return '97c75d14-033c-42d7-a317-4bdb795ab25b'; },
     async load() { return stored; },
-    async save(value) { stored = value; actions.push('save'); },
+    async save(value) {
+      if (beforeFirstSave) {
+        const wait = beforeFirstSave;
+        beforeFirstSave = undefined;
+        await wait;
+      }
+      stored = value;
+      actions.push('save');
+    },
     async clear() { stored = null; actions.push('clear'); }
   };
   const runtime = createServiceRuntime('C:\\Protected', (state, host) => ({
@@ -83,6 +92,11 @@ function controllerFixture({ occupied = false, foreign = false, stored = null } 
     startMonitoring() { actions.push('monitor'); },
     async startTunnel() {
       actions.push(state.selectedServerId);
+      if (holdFirstStart) {
+        holdFirstStart = false;
+        await new Promise(resolve => { releaseStart = resolve; });
+        if (state.status === 'disconnected') return;
+      }
       state.status = 'connected';
       guardActive = state.killSwitch !== 'off';
       assert.equal(host.servers().length, 2);
@@ -100,6 +114,7 @@ function controllerFixture({ occupied = false, foreign = false, stored = null } 
       state.status = 'disconnected';
       guardActive = state.killSwitch === 'always';
       actions.push('disconnect');
+      releaseStart?.();
     },
     async beginShutdown() { actions.push('begin-shutdown'); },
     async shutdown() { actions.push('shutdown'); },
@@ -125,6 +140,36 @@ test('service owns the session across independent commands and releases session 
   await runtime.shutdown();
   assert.deepEqual(actions, ['guard', 'monitor', 'save', first, 'save', second, 'save',
     'clear', 'disconnect', 'clear', 'begin-shutdown', 'shutdown', 'finish-shutdown']);
+});
+
+test('deferred connect acknowledges startup and disconnect cancels before the next start', async () => {
+  const { runtime, actions } = controllerFixture({ holdFirstStart: true });
+  await runtime.initialize();
+  const initial = await runtime.dispatch({ ...connect(), defer: true });
+  assert.equal(initial.result.status, 'connecting');
+  assert.equal(actions.includes(first), true);
+  assert.equal((await runtime.dispatch(request('status'))).result.status, 'connecting');
+  const cancellation = await runtime.dispatch(request('disconnect'));
+  assert.equal(cancellation.result.status, 'disconnected');
+  assert.equal(cancellation.result.guardActive, false);
+  assert.equal((await runtime.dispatch(request('status'))).result.status, 'disconnected');
+  assert.deepEqual(actions, ['guard', 'monitor', 'save', first, 'clear', 'disconnect']);
+  const next = connect();
+  next.serverId = second;
+  assert.equal((await runtime.dispatch(next)).result.status, 'connected');
+  assert.equal((await runtime.dispatch(request('status'))).result.serverId, second);
+});
+
+test('cancellation while saving a connection prevents the cores from starting', async () => {
+  let release;
+  const beforeFirstSave = new Promise(resolve => { release = resolve; });
+  const { runtime, actions } = controllerFixture({ beforeFirstSave });
+  await runtime.initialize();
+  assert.equal((await runtime.dispatch({ ...connect(), defer: true })).result.status, 'connecting');
+  const cancellation = runtime.dispatch(request('disconnect'));
+  release();
+  assert.equal((await cancellation).result.status, 'disconnected');
+  assert.equal(actions.includes(first), false);
 });
 
 test('service applies routing edits during an active session and persists permanent protection without a session', async () => {
