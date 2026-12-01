@@ -243,7 +243,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
         switchWarning = '';
         pushState();
       }
-      if (snapshot.status === 'connected') {
+      if (snapshot.status === 'connected' || snapshot.status === 'reconnecting') {
         const server = getServers().find(item => item.id === serverId && isServiceServerSupported(item));
         let switched;
         try {
@@ -255,11 +255,17 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
           return;
         }
         apply(switched);
+        if (switched.status === 'connected' && switched.serverId && switched.serverId !== serverId) {
+          await saveSelection(switched.serverId);
+          switchWarning = 'Не удалось подключиться к выбранному серверу. VPN работает через предыдущий сервер.';
+          pushState();
+          return;
+        }
         if (switched.serverId !== serverId) throw new Error('Служба сохранила предыдущий сервер.');
       } else if (!canSelectWithoutSwitch(snapshot)) {
         throw new Error('Дождитесь подключения к VPN.');
       }
-      return saveSelection();
+      return saveSelection(serverId);
     }),
     connections: () => send('connections'),
     preview: input => send('preview', { input }),

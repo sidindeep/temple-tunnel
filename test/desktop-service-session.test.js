@@ -22,7 +22,7 @@ function fixture(initial = 'disconnected', profiles = [profile(initialServer)]) 
         actual = { ...actual, serverId: input.serverId, status: 'disconnected', guardActive: false, failure: 'MANUAL_CONNECTION_FAILED' };
         return { ok: true, result: actual };
       }
-      if (input.serverId !== 'rollback') actual = { ...actual, serverId: input.serverId };
+      if (input.serverId !== 'rollback') actual = { ...actual, status: 'connected', serverId: input.serverId };
     }
     if (command === 'disconnect') actual = { ...actual, status: 'disconnected', guardActive: false };
     return { ok: true, result: actual };
@@ -66,8 +66,20 @@ test('a failed manual connection shows the service failure while disconnected', 
 
 test('desktop switch preserves the actual server if the service rolls back', async () => {
   const { open, state } = fixture('connected');
-  await assert.rejects(open().switchServer('rollback'), /предыдущий сервер/);
+  const session = open();
+  const saved = [];
+  await session.switchServer('rollback', id => saved.push(id));
   assert.equal(state.selectedServerId, initialServer);
+  assert.deepEqual(saved, [initialServer]);
+  assert.match(session.warning(), /предыдущий сервер/);
+});
+
+test('desktop sends a manual switch while the service is reconnecting', async () => {
+  const { open, state, commands } = fixture('reconnecting');
+  await open().switchServer('other');
+  assert.deepEqual(commands, ['status', 'switch']);
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, 'other');
 });
 
 test('a failed server precheck warns without changing the active connection or saving the target', async () => {

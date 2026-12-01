@@ -1495,12 +1495,12 @@ app.whenReady().then(async () => {
       if (_event.sender !== mainWindow?.webContents) return publicState();
       const selected = servers().find(server => server.id === update.selectedServerId);
       if (!selected || !isSelectableServer(selected)) throw new Error('Выберите сервер, поддерживаемый службой Temple Tunnel.');
-      await serviceSession.switchServer(selected.id, async () => {
+      await serviceSession.switchServer(selected.id, async (serverId) => {
         state.connectionStrategy = 'manual';
-        state.selectedServerId = selected.id;
+        state.selectedServerId = serverId;
         const saved = subscriptions();
         const active = saved.find(item => item.id === state.activeSubscriptionId);
-        if (active) { active.selectedServerId = selected.id; storeSubscriptions(saved); }
+        if (active) { active.selectedServerId = serverId; storeSubscriptions(saved); }
         await saveState();
         pushState();
       });

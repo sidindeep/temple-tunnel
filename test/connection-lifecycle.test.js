@@ -28,6 +28,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
       if (name === './tunnel-controller') return loadTunnelController(context);
       if(name==='node:timers/promises')return {setTimeout:(ms,...args)=>delay(seen.googleResults && ms===1500 ? 0 : ms,...args)};
       if(name==='node:os')return {...os,networkInterfaces:()=>seen.interfaces};
+      if(name==='node:perf_hooks')return {performance:{now:()=>seen.healthMonotonicMs??realRequire(name).performance.now()}};
       if(name==='./windows-ipv6')return {detectWindowsIPv6:async()=>({disabled:ipv6Disabled,status:'read',components:ipv6Disabled?4294967295:0})};
       if(name==='./windows-dns')return {detectWindowsDirectDns:async()=>({server:'192.0.2.53',source:'windows-interface',interfaceName:'Ethernet'})};
       if(name==='./connection-notices')return {createConnectionNotices:()=>realRequire(name).createConnectionNotices((title,body)=>seen.notices.push({title,body}))};
@@ -41,6 +42,8 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
         seen.healthChecks++;
         if(seen.healthDelay)await delay(seen.healthDelay);
         const advance=seen.healthClockAdvances?.shift();if(Number.isFinite(advance))seen.now+=advance;
+        const monotonicAdvance=seen.healthMonotonicAdvances?.shift();
+        if(Number.isFinite(monotonicAdvance))seen.healthMonotonicMs+=monotonicAdvance;
         const result = seen.healthResults?.shift() || seen.healthStatus || 'ok';
         return typeof result === 'string' ? {status:result} : result;
       },checkTunnelConnectivity:async(_port,_timeout,_probe,signal)=>{
@@ -289,6 +292,41 @@ test('Hysteria authenticates only in the main core and does not warm reserve ses
   assert.equal(h.context.runTunnelTest('activePool.probePorts.size'),0);
   assert.equal(h.context.snapshot().history.lastSuccessfulId,'a');
  }finally{await h.dispose();}
+});
+
+test('manual recovery retries immediately and only pauses after consecutive fast failures', async t => {
+  const h = await harness({ strategy: 'manual' });
+  t.after(() => h.dispose());
+  h.context.runTunnelTest("state.selectedServerId = 'b'");
+  await h.context.start();
+  const checks = h.seen.healthChecks;
+  const timers = [];
+  h.context.setTimeout = (run, ms) => {
+    const timer = { run, ms, cancelled: false };
+    timers.push(timer);
+    return timer;
+  };
+  h.context.clearTimeout = timer => {
+    if (timers.includes(timer)) timer.cancelled = true;
+    else clearTimeout(timer);
+  };
+  h.seen.healthStatus = 'timeout';
+  h.seen.healthMonotonicMs = 0;
+  h.seen.healthMonotonicAdvances = [100, 100, 100, 1200];
+  h.context.runTunnelTest("scheduleFailover('server offline')");
+
+  for (const [index, expectedDelay] of [0, 0, 0, 1000].entries()) {
+    assert.equal(timers[index].ms, expectedDelay);
+    timers[index].run();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.seen.healthChecks, checks + index + 1);
+    assert.equal(h.context.snapshot().selected, 'b');
+  }
+  assert.equal(timers[4].ms, 0);
+  h.context.setTimeout = setTimeout;
+  await h.context.disconnect();
+  assert.equal(timers[4].cancelled, true);
+  assert.deepEqual(h.seen.switches, []);
 });
 
 test('manual server outage preserves the TUN and recovers on the same server',async()=>{
@@ -703,7 +741,66 @@ test('manual selection attempts a prepared server despite a failed ping', async 
   assert.equal(h.seen.tunStarts, 1);
 });
 
-test('manual selection attempts an unprepared XHTTP server without preflight', async t => {
+test('automatic failover starts immediately and pauses only after a streak of fast failed replacements', async t => {
+  const h = await harness({ hysteria: true });
+  t.after(() => h.dispose());
+  h.context.runTunnelTest("profiles.push(...['d', 'e', 'f', 'g'].map(id => ({ ...profiles[0], id, name: id })))");
+  await h.context.start();
+  h.seen.healthMonotonicMs = 0;
+  h.seen.reserveAttemptDurations = [100, 100, 100, 1200];
+  h.context.runTunnelTest(`
+    activePool = undefined;
+    waitForVerifiedTunnel = async () => {
+      seen.healthMonotonicMs += seen.reserveAttemptDurations.shift();
+      throw new Error('temporary timeout');
+    };
+  `);
+  const timers = [];
+  h.context.setTimeout = (run, ms, ...args) => {
+    if (ms !== 0 && ms !== 1000) return setTimeout(run, ms, ...args);
+    const timer = { run, ms, cancelled: false };
+    timers.push(timer);
+    return timer;
+  };
+  h.context.clearTimeout = timer => {
+    if (timers.includes(timer)) timer.cancelled = true;
+    else clearTimeout(timer);
+  };
+  const tried = new Set([h.context.snapshot().selected]);
+  h.context.runTunnelTest("scheduleFailover('server offline')");
+
+  for (const [index, expectedDelay] of [0, 0, 0, 1000].entries()) {
+    assert.equal(timers[index].ms, expectedDelay);
+    await timers[index].run();
+    assert.equal(h.context.snapshot().status, 'reconnecting');
+    const selected = h.context.snapshot().selected;
+    assert.ok(!tried.has(selected));
+    tried.add(selected);
+  }
+  assert.equal(timers[4].ms, 0);
+  h.context.setTimeout = setTimeout;
+  await h.context.disconnect();
+  assert.equal(timers[4].cancelled, true);
+});
+
+test('manual selection supersedes pending automatic recovery without restarting a prepared TUN', async t => {
+  const h = await harness();
+  t.after(() => h.dispose());
+  await h.context.start();
+  h.context.runTunnelTest("scheduleFailover('temporary timeout')");
+  assert.equal(h.context.snapshot().status, 'reconnecting');
+
+  const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
+
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, 'c');
+  assert.equal(state.connectionStrategy, 'manual');
+  assert.equal(h.context.runTunnelTest('autoReconnectTimer'), undefined);
+  assert.deepEqual(h.seen.switches, ['c']);
+  assert.equal(h.seen.tunStarts, 1);
+});
+
+test('manual selection checks an unprepared XHTTP server independently before replacing a live tunnel', async t => {
   const h = await harness();
   t.after(() => h.dispose());
   h.context.runTunnelTest("profiles.find(profile => profile.id === 'c').transport = 'xhttp'");
@@ -714,7 +811,8 @@ test('manual selection attempts an unprepared XHTTP server without preflight', a
 
   assert.equal(state.status, 'connected');
   assert.equal(state.selectedServerId, 'c');
-  assert.deepEqual(h.seen.probes, []);
+  assert.deepEqual(h.seen.probes, ['c']);
+  assert.equal(h.seen.probeInterface, 'Ethernet');
   assert.deepEqual(h.seen.switches, []);
   assert.ok(h.seen.tunStarts > starts);
 });
@@ -733,7 +831,7 @@ test('disconnecting during manual switching cancels the attempt without reviving
   assert.equal(h.context.snapshot().error, '');
 });
 
-test('a failed manual switch disconnects and keeps the failed target selected', async t => {
+test('a failed manual switch returns to a verified previous server without restarting the TUN', async t => {
   const h = await harness();
   t.after(() => h.dispose());
   fakeGuard(h);
@@ -741,14 +839,50 @@ test('a failed manual switch disconnects and keeps the failed target selected', 
   h.context.runTunnelTest("waitForVerifiedTunnel = async () => { throw new Error('temporary timeout'); }");
   const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
 
-  assert.deepEqual(h.seen.switches, ['c']);
+  assert.deepEqual(h.seen.switches, ['c', 'b']);
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, 'b');
+  assert.match(state.warning, /Предыдущий VPN восстановлен/);
+  assert.equal(h.context.snapshot().running, true);
+  assert.equal(h.seen.tunStarts, 1);
+  assert.equal(h.seen.guardActive, true);
+});
+
+test('a manual switch from reconnecting reports failure if neither server works', async t => {
+  const h = await harness();
+  t.after(() => h.dispose());
+  fakeGuard(h);
+  await h.context.start();
+  h.context.runTunnelTest("state.status = 'reconnecting'; awaitingServerRecovery = true");
+  h.seen.healthStatus = 'timeout';
+  h.context.runTunnelTest("waitForVerifiedTunnel = async () => { throw new Error('temporary timeout'); }");
+  const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
+
+  assert.deepEqual(h.seen.switches, ['c', 'b']);
   assert.equal(state.status, 'disconnected');
   assert.equal(state.selectedServerId, 'c');
   assert.match(state.error, /VPN отключён/);
   assert.equal(h.context.snapshot().running, false);
-  assert.equal(h.seen.tunStarts, 1);
   assert.equal(h.seen.guardActive, false);
   assert.equal(h.seen.guardEvents.at(-1), 'clear');
+});
+
+test('an unsuccessful independent attempt keeps the healthy previous tunnel unchanged', async t => {
+  const h = await harness();
+  t.after(() => h.dispose());
+  h.context.runTunnelTest("profiles.find(profile => profile.id === 'c').transport = 'xhttp'");
+  await h.context.start();
+  h.seen.probes.length = 0;
+  h.seen.unreachableServer = 'c';
+  const starts = h.seen.tunStarts;
+  const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
+
+  assert.deepEqual(h.seen.probes, ['c']);
+  assert.deepEqual(h.seen.switches, []);
+  assert.equal(h.seen.tunStarts, starts);
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, 'b');
+  assert.match(state.warning, /VPN работает через предыдущий сервер/);
 });
 
 test('a failed fresh manual connection leaves permanent protection armed without retrying', async t => {

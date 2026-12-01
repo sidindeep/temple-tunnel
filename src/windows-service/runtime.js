@@ -198,7 +198,7 @@ function createServiceRuntime(root, createController = createTunnelController, s
         sessionRequested = true;
         state.status = 'reconnecting';
         setImmediate(() => {
-          if (!closing) startConnection(attempt => {
+          if (!closing && !busy && state.status === 'reconnecting') startConnection(attempt => {
             attempt.started = true;
             return tunnel.startTunnel();
           }, 'SESSION_RECOVERY_FAILED');
@@ -323,7 +323,10 @@ function createServiceRuntime(root, createController = createTunnelController, s
     if (request.command === 'diagnostic-poll') return success(diagnostics.poll(request.id));
     if (request.command === 'diagnostic-stop') { void diagnostics.stop(request.id); return success(true); }
     if (guardUnavailable) return { version: VERSION, ok: false, error: 'operation-failed', result: status() };
-    if (busy || (connection && request.command !== 'disconnect')) return { version: VERSION, ok: false, error: 'busy' };
+    const switchingDuringRecovery = request.command === 'switch' && state.status === 'reconnecting';
+    if (busy || (connection && request.command !== 'disconnect' && !switchingDuringRecovery)) {
+      return { version: VERSION, ok: false, error: 'busy' };
+    }
     if (request.command === 'probe-start' || request.command === 'ping-start') {
       const ticket = request.command === 'probe-start'
         ? diagnostics.startProbe(request.server, request.timeoutMs) : diagnostics.startPing(request.servers);
@@ -342,10 +345,11 @@ function createServiceRuntime(root, createController = createTunnelController, s
         if (reason) return { version: VERSION, ok: false, error: reason, result: status() };
       } else if (request.command === 'switch') {
         const selected = servers.find(server => server.id === request.serverId) || request.server;
-        if (!selected || state.status !== 'connected') {
+        if (!selected || !['connected', 'reconnecting'].includes(state.status)) {
           return { version: VERSION, ok: false, error: 'inactive-or-unknown-server' };
         }
-        if (selected.id !== state.selectedServerId) {
+        if (selected.id !== state.selectedServerId || switchingDuringRecovery) {
+          if (connection) connection.cancelled = true;
           const trace = tunnel.beginServerSwitch('вручную');
           trace('Сервер выбран', tunnel.journalProfileLabel(selected.id, selected.transport));
           if (!servers.some(item => item.id === selected.id)) servers = [...servers.slice(0, MAX_SERVERS - 1), selected];

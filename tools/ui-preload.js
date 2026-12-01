@@ -36,7 +36,7 @@ let mockState = {
   mode: 'selected',
   status: 'disconnected',
   error: '',
-  warning: 'Сервер недоступен. Через 2 секунды переключимся на резервный.',
+  warning: 'Сервер недоступен. Пробуем резервный сервер.',
   recovering: true,
   logs: []
 };

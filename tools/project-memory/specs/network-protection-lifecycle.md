@@ -191,15 +191,27 @@ Kill Switch режима «На сессию» снял фильтры. В пр�
   regardless of latency measurements. Use the existing selector for a
   prepared profile and start a fresh tunnel otherwise. Verify protected
   connectivity on the actual exit.
-- If the attempt fails, disconnect using the normal manual cleanup, keep
-  the target selected for retry, and show a connection failure. Release
+- A manual switch is accepted during reconnecting and cancels pending recovery
+  for the previous target. When a switch fails, the controller retains or
+  restores the previous confirmed server after checking the protected exit.
+  The desktop shows a warning and stores the server that actually remains active.
+- After a confirmed outage with an existing manual tunnel, retry the same
+  protected exit immediately. Run one check at a time. After three consecutive
+  failures faster than one second, wait one second before each further fast
+  retry. A slower failure resets the count. Changing the server, disconnecting,
+  or shutting down cancels any queued or in-flight manual recovery check.
+- If neither server works, or a fresh manual connection fails, use normal
+  manual cleanup and keep the requested target selected for retry. Release
   session-only WFP protection and retain permanent protection. In Windows
-  service mode, clear the active recovery record so restarting the service
-  cannot resume the failed connection.
+  service mode, clear the active recovery record.
 
 - The manual server-selection handler and automatic failover scheduler start
   separate numbered traces in the existing sanitized journal. The clock is
   monotonic per attempt. Automatic elapsed time starts at detected failure.
+- After a confirmed outage, automatic failover starts the first reserve with
+  no added delay. After three consecutive switching attempts that fail in
+  less than one second each, wait one second before the next attempt. An
+  attempt that takes at least one second breaks the fast-failure streak.
 - The trace distinguishes the WFP step, selector response, verified protected
   connectivity, and completion. An unavailable selector can lead to a full
   reconnect to the same target.

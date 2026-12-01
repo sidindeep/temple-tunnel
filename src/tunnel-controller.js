@@ -28,6 +28,10 @@ const {
   CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS
 } = require('./file-log');
 
+const FAST_FAILURE_MS = 1000;
+const FAST_FAILURE_LIMIT = 3;
+const FAST_RETRY_PAUSE_MS = 1000;
+
 function createTunnelController(state, host) {
   let networkGuard;
 
@@ -72,12 +76,17 @@ function createTunnelController(state, host) {
   let confirmingConnection = false;
 
   let awaitingServerRecovery = false;
+  let manualRecoveryTimer;
+  let manualRecoveryProbe;
+  let manualFastFailures = 0;
 
   let serverLatencies = new Map();
 
   let activeHealthPort = 0;
 
   let autoReconnectTimer;
+  let automaticAttemptStartedAt;
+  let automaticFastFailures = 0;
 
   let warningClearTimer;
 
@@ -261,6 +270,25 @@ function createTunnelController(state, host) {
     return `${result.kind === 'dns' ? 'DNS' : 'HTTPS'}, ${result.status === 'timeout' ? 'тайм-аут' : 'ошибка'}`;
   }
 
+  function stopManualRecovery() {
+    awaitingServerRecovery = false;
+    manualFastFailures = 0;
+    clearTimeout(manualRecoveryTimer);
+    manualRecoveryTimer = undefined;
+    manualRecoveryProbe?.abort();
+  }
+
+  function scheduleManualRecoveryCheck() {
+    if (!awaitingServerRecovery || manualRecoveryTimer || healthCheckInFlight || !activeHealthPort
+      || networkSuspended || networkReconnect || host.isOnline() === false) return;
+    const delay = manualFastFailures >= FAST_FAILURE_LIMIT ? FAST_RETRY_PAUSE_MS : 0;
+    manualRecoveryTimer = setTimeout(() => {
+      manualRecoveryTimer = undefined;
+      void checkActiveTunnelHealth();
+    }, delay);
+    manualRecoveryTimer.unref?.();
+  }
+
   async function checkActiveTunnelHealth() {
     if (networkSuspended || networkReconnect || host.isOnline() === false) return;
     if (healthCheckInFlight || (state.status !== 'connected' && !awaitingServerRecovery) || !activeHealthPort) return;
@@ -273,20 +301,28 @@ function createTunnelController(state, host) {
     const stillCurrent = () => (state.status === 'connected' || awaitingServerRecovery) && activeHealthPort === checkedPort
       && state.selectedServerId === checkedServerId && tunnelOperationId === checkedOperation;
     const checkingMessage = 'Проверяем соединение… Текущий сервер сохраняется до подтверждения сбоя.';
+    const manualProbe = awaitingServerRecovery ? new AbortController() : undefined;
+    const started = manualProbe && performance.now();
+    if (manualProbe) manualRecoveryProbe = manualProbe;
     healthCheckInFlight = true;
     try {
-      let result = await checkTunnelReadiness(checkedPort, undefined, undefined, connectivityOptions);
-      if (!stillCurrent()) return;
-      if (awaitingServerRecovery) {
+      let result = await checkTunnelReadiness(checkedPort, undefined, manualProbe?.signal, connectivityOptions).catch(error => {
+        if (!manualProbe) throw error;
+        return { status: 'error' };
+      });
+      if (!stillCurrent() || manualProbe?.signal.aborted) return;
+      if (manualProbe) {
         // Probe the existing outbound: restarting the TUN would also kill direct sessions.
         if (result.status === 'ok') {
-          awaitingServerRecovery = false;
+          stopManualRecovery();
           state.status = 'connected';
           state.error = '';
           state.warning = '';
           if (activePool) activePool.activeConfirmedAt = Date.now();
           host.log(`Соединение с выбранным сервером восстановлено без перезапуска туннеля.${profile}`, 'recovered');
           host.connectionNotices.connected(host.servers().find(item => item.id === checkedServerId)?.name || 'VPN');
+        } else {
+          manualFastFailures = performance.now() - started < FAST_FAILURE_MS ? manualFastFailures + 1 : 0;
         }
         return;
       }
@@ -315,10 +351,12 @@ function createTunnelController(state, host) {
         }
       }
     } finally {
+      if (manualRecoveryProbe === manualProbe) manualRecoveryProbe = undefined;
       healthCheckInFlight = false;
       confirmingConnection = false;
       if (state.warning === checkingMessage) state.warning = '';
       host.pushState();
+      scheduleManualRecoveryCheck();
     }
   }
 
@@ -579,6 +617,8 @@ function createTunnelController(state, host) {
     if (clearFailures) failedServerIds.clear();
     if (clearWarning) state.warning = '';
     automaticRecoveryActive = false;
+    automaticAttemptStartedAt = undefined;
+    automaticFastFailures = 0;
   }
 
   function isRecoverableTunnelError(error) {
@@ -630,16 +670,17 @@ function createTunnelController(state, host) {
     if (autoReconnectTimer) return;
     if (state.connectionStrategy === 'manual') {
       if (coreProcess && activeHealthPort) {
+        if (awaitingServerRecovery) return;
         host.connectionNotices.lost('Выбранный сервер недоступен. Трафик через VPN не проходит. Ожидаем восстановления этого сервера.');
         awaitingServerRecovery = true;
         state.status = 'reconnecting';
         state.error = '';
         state.warning = 'Выбранный сервер недоступен. Ожидаем его восстановления. Исключения продолжают работать напрямую.';
-        host.log(`Сервер недоступен: ${reason}. Локальный туннель сохранён; проверяем тот же сервер каждые 10 секунд.`, 'server-unavailable');
+        host.log(`Сервер недоступен: ${reason}. Локальный туннель сохранён; повторная проверка того же сервера запущена.`, 'server-unavailable');
         host.pushState();
+        scheduleManualRecoveryCheck();
         return;
       }
-      awaitingServerRecovery = false;
       host.connectionNotices.stopped();
       const operationId = tunnelOperationId;
       void stopTunnel().then(() => {
@@ -651,6 +692,11 @@ function createTunnelController(state, host) {
       });
       return;
     }
+    const fastFailure = automaticRecoveryActive && automaticAttemptStartedAt !== undefined
+      && performance.now() - automaticAttemptStartedAt < FAST_FAILURE_MS;
+    automaticFastFailures = fastFailure ? automaticFastFailures + 1 : 0;
+    automaticAttemptStartedAt = undefined;
+    const retryPause = automaticFastFailures >= FAST_FAILURE_LIMIT ? FAST_RETRY_PAUSE_MS : 0;
     const switchTrace = beginServerSwitch('авто');
     switchTrace('Сбой обнаружен', switchNetworkState());
     host.connectionNotices.lost();
@@ -686,7 +732,8 @@ function createTunnelController(state, host) {
 
     const failedName = failed?.name || 'Текущий сервер';
     state.status = 'reconnecting';
-    state.warning = `Сервер «${failedName}» недоступен. Через 2 секунды переключимся на «${next.name}».`;
+    const nextAttempt = retryPause ? `Через секунду попробуем «${next.name}».` : `Пробуем «${next.name}».`;
+    state.warning = `Сервер «${failedName}» недоступен. ${nextAttempt}`;
     host.log(`Сервер недоступен: ${reason}. Запланировано переключение на ${next.name}.`, 'reconnecting');
     host.pushState();
 
@@ -708,9 +755,10 @@ function createTunnelController(state, host) {
         await host.saveState();
         if (manualStopSince(disconnectId) || !automaticRecoveryActive) return;
         host.pushState();
+        automaticAttemptStartedAt = performance.now();
         await startTunnel({ automatic: true, switchTrace });
       } catch (error) {
-        if (manualStopSince(disconnectId)) return;
+        if (manualStopSince(disconnectId) || !automaticRecoveryActive) return;
         switchTrace('Автопереключение завершилось ошибкой');
         automaticRecoveryActive = false;
         state.status = 'error';
@@ -718,7 +766,7 @@ function createTunnelController(state, host) {
         host.connectionNotices.failed();
         host.pushState();
       }
-    }, 2000);
+    }, retryPause);
     autoReconnectTimer.unref?.();
   }
 
@@ -730,7 +778,7 @@ function createTunnelController(state, host) {
   async function stopTunnel({ keepRecovery = false, immediate = false, operationId, keepNetwork = false } = {}) {
     host.abortDiagnostics();
     serverSwitchProbe?.abort();
-    awaitingServerRecovery = false;
+    stopManualRecovery();
     clearTimeout(networkRetryTimer);
     if (operationId === undefined && !keepNetwork) { networkRetryAttempt = 0; networkRetryAt = 0; }
     reserveController?.abort();
@@ -860,7 +908,10 @@ function createTunnelController(state, host) {
         }
         if (activePool) activePool.activeConfirmedAt = Date.now();
         host.log('VPN доступен после смены сети; действующий туннель сохранён.', 'network-verified');
-      } finally { healthCheckInFlight = false; }
+      } finally {
+        healthCheckInFlight = false;
+        scheduleManualRecoveryCheck();
+      }
     })();
     networkCheckInFlight = pending;
     try { await pending; }
@@ -882,6 +933,7 @@ function createTunnelController(state, host) {
       await pauseForNetwork('offline');
       return;
     }
+    scheduleManualRecoveryCheck();
     // Other VPNs add/remove adapters while connecting. Keep the current tunnel
     // unless a protected check confirms that the settled network broke it.
     if (networkRecheckNeeded && !networkReconnect) {
@@ -973,7 +1025,7 @@ function createTunnelController(state, host) {
     const child = coreProcess;
     const id = state.selectedServerId;
     const previousId = pool.activeId;
-    const wasConnected = state.status === 'connected';
+    const wasRecovering = state.status === 'reconnecting';
     const target = host.servers().find(item => item.id === id);
     const profile = journalProfileLabel(id, target?.transport);
     const closePreviousConnections = async (selectedId) => {
@@ -993,14 +1045,20 @@ function createTunnelController(state, host) {
       await selectOutbound(pool, id, controller.signal);
       outboundChanged = true;
       switchTrace?.('Селектор подтвердил смену');
-      await closePreviousConnections(id);
+      if (!manualAttempt) await closePreviousConnections(id);
       phase = 'проверка защищённого соединения';
       const result = await waitForVerifiedTunnel(child, activeHealthPort, 8000, controller.signal,
         message => host.log(`Переключение на профиль ${profile}. ${message}`), { staggerMs: probeStaggerMs(target) });
       assertTunnelOperation(operationId, automatic);
       if (child !== coreProcess || child.exitCode !== null) throw new Error('Core stopped');
+      if (manualAttempt) {
+        await closePreviousConnections(id);
+        assertTunnelOperation(operationId, automatic);
+        if (child !== coreProcess || child.exitCode !== null) throw new Error('Core stopped');
+      }
       switchTrace?.('Новый выход ответил на защищённую проверку');
       pool.activeId = id;
+      child.connectedServerId = id;
       pool.activeConfirmedAt = Date.now();
       const memory = selectionHistory();
       recordResult(memory.history, id, result); memory.lastSuccessfulId = id;
@@ -1026,8 +1084,7 @@ function createTunnelController(state, host) {
       const reason = error?.code === 'AUTH_FAILED' ? 'сервер отклонил авторизацию'
         : child.exitCode !== null ? 'ядро завершилось' : phase;
       switchTrace?.('Горячая проверка не пройдена', reason);
-      if (manualAttempt && outboundChanged) throw error;
-      if (!automatic && wasConnected && outboundChanged && previousId !== id && pool.activeId === previousId
+      if (!automatic && outboundChanged && previousId !== id && pool.activeId === previousId
         && coreProcess === child && child.exitCode === null) {
         let restored;
         try {
@@ -1055,12 +1112,14 @@ function createTunnelController(state, host) {
           state.status = 'connected';
           state.warning = persisted ? 'Выбранный сервер не прошёл проверку. Предыдущий VPN восстановлен.'
             : 'Предыдущий VPN восстановлен. Не удалось сохранить выбор сервера.';
-          host.log(`Быстрое переключение на профиль ${profile} не подтверждено (${reason}). Предыдущий VPN восстановлен без перезапуска TUN.`);
+          host.log(`Быстрое переключение на профиль ${profile} не подтверждено (${reason}). Предыдущий VPN восстановлен без перезапуска TUN.`,
+            wasRecovering ? 'recovered' : undefined);
           scheduleReserveCheck();
           host.pushState();
           return true;
         }
       }
+      if (manualAttempt && outboundChanged) throw error;
       host.log(`Быстрое переключение не подтверждено (${reason}). Выполняется полная проверка подключения. Профиль ${profile}.`);
       return false;
     } finally {
@@ -1069,12 +1128,35 @@ function createTunnelController(state, host) {
   }
 
   async function startManualConnection(options) {
-    const operationId = tunnelOperationId + 1;
+    const targetId = state.selectedServerId;
+    const previousServer = host.servers().find(server => server.id !== targetId && server.id === coreProcess?.connectedServerId);
+    let operationId = tunnelOperationId + 1;
+    cancelAutomaticRecovery();
+    clearTimeout(networkRetryTimer);
+    networkReconnect = false;
     try {
-      await startTunnel({ ...options, manualAttempt: true });
+      await startTunnel({ ...options, manualAttempt: true, previousServer });
     } catch (error) {
       if (operationId !== tunnelOperationId) return;
       const message = connectionErrorMessages[classifyConnectionError(error)];
+      if (previousServer && !networkSuspended && host.isOnline() !== false) {
+        state.selectedServerId = previousServer.id;
+        operationId++;
+        try {
+          await startTunnel({ manualAttempt: true });
+          if (operationId !== tunnelOperationId) return;
+          if (state.status === 'connected') {
+            state.warning = 'Не удалось подключиться к выбранному серверу. Предыдущий VPN восстановлен.';
+            host.pushState();
+            return;
+          }
+        } catch { /* The previous VPN could not be restored. */ }
+        if (operationId !== tunnelOperationId) return;
+        state.selectedServerId = targetId;
+        const saved = host.subscriptions();
+        const active = saved.find(item => item.id === state.activeSubscriptionId);
+        if (active) { active.selectedServerId = targetId; host.storeSubscriptions(saved); }
+      }
       const disconnect = manualDisconnect();
       const cleanupId = tunnelOperationId;
       await disconnect;
@@ -1087,7 +1169,8 @@ function createTunnelController(state, host) {
     }
   }
 
-  async function startTunnel({ automatic = false, retry = false, switchTrace, verifiedSwitch, manualAttempt = false } = {}) {
+  async function startTunnel({ automatic = false, retry = false, switchTrace, verifiedSwitch, manualAttempt = false, previousServer } = {}) {
+    stopManualRecovery();
     serverSwitchProbe?.abort();
     if (!retry && !automatic) { networkRetryAttempt = 0; networkRetryAt = 0; }
     const operationId = ++tunnelOperationId;
@@ -1118,6 +1201,44 @@ function createTunnelController(state, host) {
     networkReconnect = false;
     if (!rebuild && await tryHotSwitch(automatic, operationId, switchTrace, manualAttempt)) return;
     if (operationId !== tunnelOperationId) return;
+    const candidate = previousServer && host.servers().find(item => item.id === state.selectedServerId);
+    if (candidate && candidate.protocol !== 'hysteria2' && coreProcess?.connectedServerId === previousServer.id && activeHealthPort) {
+      const child = coreProcess;
+      const wasRecovering = state.status === 'reconnecting';
+      const controller = new AbortController();
+      serverSwitchProbe = controller;
+      const { signal } = controller;
+      state.status = 'connecting';
+      host.pushState();
+      try {
+        const { interfaceName } = await detectWindowsDirectDns();
+        if (operationId !== tunnelOperationId) return;
+        if (interfaceName) {
+          const result = await probeServer(candidate, host.corePath(), host.xrayPath(), { signal, upstreamInterface: interfaceName });
+          if (operationId !== tunnelOperationId) return;
+          if (result.status !== 'ok' && coreProcess === child && child.exitCode === null
+            && (await checkTunnelReadiness(activeHealthPort, 3000, signal, { staggerMs: probeStaggerMs(previousServer) })).status === 'ok'
+            && operationId === tunnelOperationId && coreProcess === child && child.exitCode === null) {
+            state.selectedServerId = previousServer.id;
+            const saved = host.subscriptions();
+            const active = saved.find(item => item.id === state.activeSubscriptionId);
+            if (active) { active.selectedServerId = previousServer.id; host.storeSubscriptions(saved); }
+            await host.saveState();
+            if (operationId !== tunnelOperationId || coreProcess !== child || child.exitCode !== null) return;
+            state.status = 'connected';
+            state.error = '';
+            state.warning = 'Не удалось подключиться к выбранному серверу. VPN работает через предыдущий сервер.';
+            switchTrace?.('Прежний выход подтверждён', switchNetworkState());
+            host.log(state.warning, wasRecovering ? 'recovered' : undefined);
+            host.pushState();
+            return;
+          }
+        }
+      } finally {
+        if (serverSwitchProbe === controller) serverSwitchProbe = undefined;
+      }
+      if (operationId !== tunnelOperationId) return;
+    }
     switchTrace?.('Начато полное переподключение', switchNetworkState());
     const startedAt = Date.now();
     const stage = (message) => host.log(`[Подключение ${operationId}, +${Date.now() - startedAt} мс] ${message}`);
@@ -1464,6 +1585,7 @@ function createTunnelController(state, host) {
       child.routePreview = { route: pool ? config.route : routeWithoutPool, executable,
         hasIpv6: tun.address.some(address => address.includes(':')) };
       child.leakTestDns = config.dns;
+      child.connectedServerId = server.id;
       state.status = 'connected';
       networkRetryAttempt = 0; networkRetryAt = 0;
       host.connectionNotices.connected(server.name);
@@ -1635,7 +1757,9 @@ function createTunnelController(state, host) {
   }
 
   function startMonitoring() {
-    healthTimer = setInterval(() => void checkActiveTunnelHealth(), 10000);
+    healthTimer = setInterval(() => {
+      if (!awaitingServerRecovery) void checkActiveTunnelHealth();
+    }, 10000);
     healthTimer.unref?.();
     networkTimer = setInterval(() => void pollNetwork().catch(() => {}), 2000);
     networkTimer.unref?.();
@@ -1654,6 +1778,7 @@ function createTunnelController(state, host) {
 
   function beginShutdown() {
     tunnelOperationId += 1;
+    stopManualRecovery();
     connectionController?.abort();
     latencyController?.abort();
     return Promise.allSettled([selectionInFlight, latencyRefreshInFlight]);
@@ -1666,6 +1791,7 @@ function createTunnelController(state, host) {
   }
 
   function finishShutdown() {
+    stopManualRecovery();
     clearTimeout(networkRetryTimer);
     clearTimeout(reserveTimer);
     reserveController?.abort();

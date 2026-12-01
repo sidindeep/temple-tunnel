@@ -178,6 +178,17 @@ test('service leaves a failed manual target selected and clears the active sessi
   await runtime.shutdown();
 });
 
+test('service accepts a manual switch while waiting to restore a saved connection', async () => {
+  const { runtime, actions } = controllerFixture({ occupied: true, stored: connect() });
+  await runtime.initialize();
+  assert.equal((await runtime.dispatch(request('status'))).result.status, 'reconnecting');
+  const result = await runtime.dispatch(request('switch', { serverId: second }));
+  assert.equal(result.ok, true);
+  assert.equal(result.result.status, 'connected');
+  assert.equal(result.result.serverId, second);
+  assert.ok(actions.includes(second));
+});
+
 test('service owns the session across independent commands and releases session protection on disconnect', async () => {
   const { runtime, actions } = controllerFixture();
   await runtime.initialize();
