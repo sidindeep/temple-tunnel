@@ -7,13 +7,15 @@ const { createWriteStream } = require('node:fs');
 const VERSION = /^\d+\.\d+\.\d+$/;
 const MAX_MANIFEST_BYTES = 65536;
 const RELEASE_REDIRECTS = new Set([301, 302, 303, 307, 308]);
+const STABLE_PRODUCT = 'temple-tunnel';
+const PREVIEW_PRODUCT = 'temple-tunnel-service-preview';
 function compare(a,b) {
   if (!VERSION.test(a) || !VERSION.test(b)) throw new Error('Некорректная версия пакета.');
   const left = a.split('.').map(Number), right = b.split('.').map(Number);
   for (let i=0;i<3;i++) if (left[i] !== right[i]) return left[i] > right[i] ? 1 : -1;
   return 0;
 }
-function verifyEnvelope(bytes, publicKey, appVersion, rollback = false) {
+function verifyEnvelope(bytes, publicKey, appVersion, rollback = false, product = STABLE_PRODUCT) {
   if (bytes.length > MAX_MANIFEST_BYTES) throw new Error('Манифест обновления слишком большой.');
   let envelope, manifest;
   try {
@@ -22,7 +24,8 @@ function verifyEnvelope(bytes, publicKey, appVersion, rollback = false) {
     if (!crypto.verify(null,payload,publicKey,Buffer.from(envelope.signature,'base64'))) throw Error();
     manifest = JSON.parse(payload.toString('utf8'));
   } catch { throw new Error('Подпись пакета обновления недействительна.'); }
-  if (!manifest || manifest.product !== 'temple-tunnel' || manifest.schema !== 1 || !['cores','app'].includes(manifest.kind)
+  const kinds = product === PREVIEW_PRODUCT ? ['app'] : ['cores', 'app'];
+  if (!manifest || manifest.product !== product || manifest.schema !== 1 || !kinds.includes(manifest.kind)
       || !VERSION.test(manifest.version) || !VERSION.test(manifest.minApp)
       || compare(appVersion,manifest.minApp) < 0) throw new Error('Пакет несовместим с этой версией приложения.');
   if (manifest.kind === 'cores' && (!VERSION.test(manifest.maxApp) || compare(appVersion,manifest.maxApp) > 0))
@@ -49,8 +52,9 @@ function validateReleaseExpiry(value, now = Date.now()) {
   if (expires <= now) throw new Error('Срок действия подписанного манифеста истёк.');
 }
 
-async function requestAsset(url, channel, fetchImpl, signal, allowMissing = false) {
+async function requestAsset(url, channel, fetchImpl, signal, allowMissing = false, additionalOrigin) {
   const allowedOrigins = new Set([new URL(channel.repositoryUrl).origin, ...channel.assetOrigins]);
+  if (additionalOrigin) allowedOrigins.add(additionalOrigin);
   for (let redirects = 0; redirects < 5; redirects += 1) {
     if (url.protocol !== 'https:' || url.username || url.password || !allowedOrigins.has(url.origin))
       throw new Error('Канал обновлений перенаправил запрос на неподдерживаемый адрес.');
@@ -92,14 +96,16 @@ async function verifyFiles(directory, manifest) {
     if (actual.sha256 !== file.sha256 || actual.size !== file.size) throw new Error('Контрольная сумма пакета не совпадает.');
   }
 }
-function createUpdates(root, publicKey, appVersion) {
+function createUpdates(root, publicKey, appVersion, { preview = false } = {}) {
+  const product = preview ? PREVIEW_PRODUCT : STABLE_PRODUCT;
+  const verify = (bytes, rollback) => verifyEnvelope(bytes, publicKey, appVersion, rollback, product);
   const validId = id => typeof id === 'string' && /^[a-f0-9]{64}$/.test(id);
   async function readGeneration(id, rollback = true) {
     if (!validId(id)) throw new Error('Некорректная сохранённая версия.');
     const directory = path.join(root,id);
     const bytes = await fs.readFile(path.join(directory,'update.json'));
     if (crypto.createHash('sha256').update(bytes).digest('hex') !== id) throw new Error('Манифест был изменён.');
-    const manifest = verifyEnvelope(bytes,publicKey,appVersion,rollback);
+    const manifest = verify(bytes, rollback);
     await verifyFiles(directory,manifest);
     return { id, directory, manifest };
   }
@@ -128,7 +134,7 @@ function createUpdates(root, publicKey, appVersion) {
   }
   function verifyOnline(bytes) {
     // The local rollback policy stays separate. Older online releases are never offered.
-    const manifest = verifyEnvelope(bytes,publicKey,appVersion,true);
+    const manifest = verify(bytes, true);
     if (manifest.kind !== 'app') throw new Error('Онлайн-канал должен содержать обновление приложения.');
     validateReleaseExpiry(manifest.expiresAt);
     return manifest;
@@ -136,15 +142,15 @@ function createUpdates(root, publicKey, appVersion) {
   return {
     async stage(file) {
       if ((await fs.stat(file)).size > MAX_MANIFEST_BYTES) throw new Error('Манифест слишком большой.');
-      const bytes = await fs.readFile(file), manifest = verifyEnvelope(bytes,publicKey,appVersion);
+      const bytes = await fs.readFile(file), manifest = verify(bytes);
       await verifyFiles(path.dirname(file),manifest);
       return stageVerified(bytes,manifest,async staging => {
         for (const entry of manifest.files) await pipeline(createReadStream(path.join(path.dirname(file),entry.name)),createWriteStream(path.join(staging,entry.name),{flags:'wx'}));
       });
     },
     async checkOnline(channel, fetchImpl = fetch) {
-      const url = new URL(`${channel.repositoryUrl}/releases/latest/download/update.json`);
-      const body = await requestAsset(url,channel,fetchImpl,AbortSignal.timeout(15000),true);
+      const url = new URL(preview ? channel.preview.manifestUrl : `${channel.repositoryUrl}/releases/latest/download/update.json`);
+      const body = await requestAsset(url,channel,fetchImpl,AbortSignal.timeout(15000),true,preview ? url.origin : undefined);
       if (!body) return { status: 'unpublished' };
       const chunks = [];
       for await (const chunk of boundedChunks(body,MAX_MANIFEST_BYTES,'Манифест обновления слишком большой.')) chunks.push(chunk);
@@ -159,7 +165,8 @@ function createUpdates(root, publicKey, appVersion) {
         throw new Error('Версия обновления изменилась. Проверьте обновления снова.');
       const installer = manifest.files[0];
       return stageVerified(offer.bytes,manifest,async staging => {
-        const url = new URL(`${channel.repositoryUrl}/releases/download/v${manifest.version}/setup.exe`);
+        const tag = (preview ? channel.preview.tagPrefix : 'v') + manifest.version;
+        const url = new URL(`${channel.repositoryUrl}/releases/download/${tag}/setup.exe`);
         const signal = AbortSignal.timeout(5 * 60 * 1000);
         const body = await requestAsset(url,channel,fetchImpl,signal);
         await pipeline(boundedChunks(body,installer.size,'Размер загруженного пакета превышает подписанный размер.'),
@@ -176,6 +183,25 @@ function createUpdates(root, publicKey, appVersion) {
       return fresh;
     },
     async previous(kind) { const saved = await pointer(kind); return saved.previous ? readGeneration(saved.previous) : null; },
+    async recordPreviewInstall(generation) {
+      const saved = await pointer('app');
+      await publish('app', { ...saved, pending: generation.id });
+    },
+    async clearPreviewInstall(generation) {
+      const { pending, ...saved } = await pointer('app');
+      if (pending === generation.id) await publish('app', saved);
+    },
+    async reconcilePreviewInstall() {
+      const { pending, ...saved } = await pointer('app');
+      if (!pending) return;
+      const fresh = await readGeneration(pending);
+      if (compare(fresh.manifest.version, appVersion) !== 0) return;
+      if (saved.current !== fresh.id) {
+        await publish('app', { current: fresh.id, previous: saved.current || null });
+      } else {
+        await publish('app', saved);
+      }
+    },
     async rollbackCores() {
       const saved = await pointer('cores');
       const previous = saved.previous ? await readGeneration(saved.previous) : null;
@@ -185,4 +211,4 @@ function createUpdates(root, publicKey, appVersion) {
     readGeneration
   };
 }
-module.exports = { compare, verifyEnvelope, verifyFiles, validateReleaseExpiry, hash, createUpdates };
+module.exports = { compare, verifyEnvelope, verifyFiles, validateReleaseExpiry, hash, createUpdates, PREVIEW_PRODUCT };

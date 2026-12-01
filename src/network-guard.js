@@ -4,12 +4,16 @@ const { promisify } = require('node:util');
 const run = promisify(execFile);
 function guardError(error, action) {
   const stage = action === 'status' ? 'проверить' : 'применить';
+  if (/WFP error owner-mismatch:/.test(String(error.stderr || ''))) return foreignGuard();
   const match = String(error.stderr || '').match(/WFP error (?:[a-z-]+: )?(\d+)/);
   const code = match ? Number(match[1]) : undefined;
   if (code === 5) return new Error(`Не удалось ${stage} системную защиту: Windows отказала в доступе. Запустите приложение от администратора.`);
   if (error.code === 'ENOENT') return new Error('Модуль системной защиты не найден. Восстановите установку приложения.');
   if (code === 0x80320004) return new Error('Ошибка модуля системной защиты: указан неизвестный слой WFP. Обновите приложение.');
   return new Error(`Не удалось ${stage} системную защиту.${code === undefined ? ' Проверьте установку приложения и службу BFE Windows.' : ` Код Windows: ${code}.`}`);
+}
+function foreignGuard() {
+  return Object.assign(new Error('Системная защита принадлежит другому экземпляру Temple Tunnel.'), { code: 'GUARD_FOREIGN' });
 }
 function applicationPaths(applications) {
   return [...new Set(applications.map(item => {
@@ -29,7 +33,7 @@ function guardArguments(state, corePaths, tun = '-') {
   if (effectiveMode === 'selected' && !protect.length) throw new Error('Для Kill switch выберите приложения и их EXE-файлы.');
   return ['apply', effectiveMode, tun, ...allow.flatMap(p => ['--allow',p]), ...protect.flatMap(p => ['--protect',p])];
 }
-function createGuard(executable, execute = run) {
+function createGuard(executable, execute = run, owner) {
   let queue = Promise.resolve(), active = false, known = false;
   let appliedPolicy;
   function enqueue(operation) {
@@ -38,7 +42,9 @@ function createGuard(executable, execute = run) {
     return pending;
   }
   async function command(args) {
-    try { return await execute(executable, args, { windowsHide: true, timeout: 15000, maxBuffer: 16384 }); }
+    const [action, ...options] = args;
+    const commandArgs = owner ? [`${action}-owned`, ...options, '--owner', owner] : args;
+    try { return await execute(executable, commandArgs, { windowsHide: true, timeout: 15000, maxBuffer: 16384 }); }
     catch (error) { throw guardError(error, args[0]); }
   }
   function noteState(enabled) {
@@ -52,6 +58,7 @@ function createGuard(executable, execute = run) {
   }
   async function readActive() {
     const status = (await command(['status'])).stdout.trim();
+    if (status === 'foreign') throw foreignGuard();
     if (!['active', 'off'].includes(status)) throw new Error('Некорректный ответ системной защиты.');
     return status === 'active';
   }

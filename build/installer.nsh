@@ -41,6 +41,7 @@
   Pop $R0
 !macroend
 
+!ifndef TEMPLE_SERVICE_PREVIEW
 !macro customUnInstall
   ${ifNot} ${isUpdated}
     IfFileExists "$INSTDIR\resources\bin\network-guard.exe" 0 temple_guard_done
@@ -54,3 +55,4 @@
     temple_guard_done:
   ${endif}
 !macroend
+!endif

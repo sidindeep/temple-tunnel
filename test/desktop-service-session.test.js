@@ -1,0 +1,129 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { createDesktopServiceSession } = require('../src/windows-service/desktop-session');
+const initialServer = 'a'.repeat(24);
+const profile = id => ({ id, host: 'vpn.example', port: 443, transport: 'tcp', protocol: 'vless', security: 'none',
+  uuid: '97c75d14-033c-42d7-a317-4bdb795ab25b' });
+
+function fixture(initial = 'disconnected', profiles = [profile(initialServer)]) {
+  const state = { status: 'disconnected', selectedServerId: initialServer, killSwitch: 'session' };
+  let actual = { status: initial, serverId: initialServer, guardActive: initial === 'connected', guardKnown: true };
+  const commands = [];
+  let lastConnect;
+  const request = async (command, input) => {
+    commands.push(command);
+    if (command === 'connect') {
+      lastConnect = input;
+      actual = { ...actual, status: 'connected', guardActive: true };
+    }
+    if (command === 'switch' && input.serverId !== 'rollback') actual = { ...actual, serverId: input.serverId };
+    if (command === 'disconnect') actual = { ...actual, status: 'disconnected', guardActive: false };
+    return { ok: true, result: actual };
+  };
+  const open = () => createDesktopServiceSession(request, {
+    getState: () => state, getServers: () => profiles, pushState() {}
+  });
+  return { state, commands, open, connectInput: () => lastConnect };
+}
+
+test('closing a desktop session leaves the service connected and a reopened session reads it', async () => {
+  const { open, state, commands } = fixture();
+  const first = open();
+  await first.toggle();
+  assert.equal(state.status, 'connected');
+  await first.switchServer('other');
+  first.close();
+  state.status = 'disconnected';
+  state.selectedServerId = initialServer;
+  const second = open();
+  await second.refresh();
+  assert.equal(state.status, 'connected');
+  assert.equal(state.selectedServerId, 'other');
+  assert.equal(second.guardActive(), true);
+  assert.ok(!commands.includes('disconnect'));
+  await second.toggle();
+  assert.equal(state.status, 'disconnected');
+  assert.equal(state.killSwitch, 'session');
+});
+
+test('desktop switch preserves the actual server if the service rolls back', async () => {
+  const { open, state } = fixture('connected');
+  await assert.rejects(open().switchServer('rollback'), /предыдущий сервер/);
+  assert.equal(state.selectedServerId, initialServer);
+});
+
+test('Preview settings use the service both before connection and during an active session', async () => {
+  const { open, state, commands, connectInput } = fixture();
+  const session = open();
+  await session.editConfiguration(() => { state.mode = 'selected'; });
+  await session.toggle();
+  assert.equal(connectInput().settings.mode, 'selected');
+  await session.editConfiguration(() => { state.mode = 'bypass'; });
+  assert.equal(commands.filter(command => command === 'configure').length, 2);
+});
+
+test('Preview sends only compatible profiles and keeps the selected server in a full list', async () => {
+  const compatible = Array.from({ length: 40 }, (_, index) => profile(index.toString(16).padStart(24, '0')));
+  const unsupported = { ...profile(initialServer), xhttpExtra: { downloadSettings: {} } };
+  const { open, state, connectInput } = fixture('disconnected', [unsupported, ...compatible]);
+  // Use the last profile despite the service limit on a single connect request.
+  state.selectedServerId = compatible.at(-1).id;
+  const session = open();
+  // The fake service initially reports disconnected and holds no live selection.
+  await session.toggle();
+  assert.equal(connectInput().serverId, compatible.at(-1).id);
+  assert.equal(connectInput().servers.length, 32);
+  assert.ok(!connectInput().servers.some(server => server.id === unsupported.id));
+});
+
+test('desktop exposes explicit shutdown for an owned guard after failed recovery', async () => {
+  const state = {};
+  const commands = [];
+  const request = async command => {
+    commands.push(command);
+    return { ok: true, result: command === 'status'
+      ? { status: 'error', failure: 'SESSION_UNREADABLE', guardKnown: true, guardActive: true }
+      : { status: 'disconnected', guardKnown: true, guardActive: false } };
+  };
+  const session = createDesktopServiceSession(request, { getState: () => state, getServers: () => [], pushState() {} });
+  await session.refresh();
+  assert.equal(session.canReleaseGuard(), true);
+  assert.match(state.error, /снять её блокировку/);
+  await session.disconnect();
+  assert.deepEqual(commands, ['status', 'status', 'disconnect']);
+  assert.equal(session.canReleaseGuard(), false);
+});
+
+test('desktop displays each new notice once and ignores notices from before it opened', async () => {
+  const state = {};
+  const notices = [];
+  let actual = { status: 'connected', notice: { id: 'old', title: 'old', body: 'old' } };
+  const session = createDesktopServiceSession(async () => ({ ok: true, result: actual }), {
+    getState: () => state, getServers: () => [], pushState() {},
+    notify: (title, body) => notices.push([title, body])
+  });
+  await session.refresh();
+  actual = { status: 'reconnecting', notice: { id: 'new', title: 'VPN', body: 'Reconnecting' } };
+  await session.refresh();
+  await session.refresh();
+  assert.deepEqual(notices, [['VPN', 'Reconnecting']]);
+});
+
+test('Preview update requires an idle service and a fresh read-only protection check', async () => {
+  const commands = [];
+  let state = { status: 'connected', guardKnown: true, guardActive: false };
+  let ready = false;
+  const session = createDesktopServiceSession(async command => {
+    commands.push(command);
+    return { ok: true, result: command === 'status' ? state : ready };
+  }, { getState: () => ({}), getServers: () => [], pushState() {} });
+  const installer = () => { commands.push('installer'); };
+  await assert.rejects(session.withIdleServiceForUpdate(installer), /отключите VPN/);
+  assert.deepEqual(commands.splice(0), ['status']);
+  state = { ...state, status: 'disconnected' };
+  await assert.rejects(session.withIdleServiceForUpdate(installer), /активный TUN/);
+  assert.deepEqual(commands.splice(0), ['status', 'update-ready']);
+  ready = true;
+  await session.withIdleServiceForUpdate(installer);
+  assert.deepEqual(commands, ['status', 'update-ready', 'installer']);
+});

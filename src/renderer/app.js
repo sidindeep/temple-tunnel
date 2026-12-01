@@ -779,7 +779,7 @@ function renderStatus(state) {
     disconnecting: 'Отключение…',
     error: 'Ошибка'
   };
-  const connectionActive = ['connecting', 'connected', 'reconnecting'].includes(state.status);
+  const connectionActive = state.canReleaseServiceGuard || ['connecting', 'connected', 'reconnecting'].includes(state.status);
   const selectedServer = state.servers.find((server) => server.id === state.selectedServerId && server.supported);
   const missingSelectedApps = state.mode === 'selected' && state.applications.length === 0;
   const cannotConnect = !connectionActive && (!selectedServer || missingSelectedApps);
@@ -788,7 +788,7 @@ function renderStatus(state) {
     connected: 'Отключить VPN',
     reconnecting: 'Остановить переподключение'
   };
-  const powerLabel = powerLabels[state.status]
+  const powerLabel = (state.canReleaseServiceGuard ? 'Отключить VPN' : powerLabels[state.status])
     || (missingSelectedApps ? 'Сначала выберите приложение' : !selectedServer ? 'Сначала выберите сервер' : 'Подключить VPN');
   elements.statusBadge.className = `status-badge ${state.status === 'connected' ? 'online' : state.status}`;
   elements.statusBadge.querySelector('span').textContent = labels[state.status] || state.status;
@@ -1016,6 +1016,10 @@ elements.refreshSubscriptionButton.addEventListener('click', async () => {
   }
 });
 elements.powerButton.addEventListener('click', async () => {
+  if (currentState.canReleaseServiceGuard) {
+    await run(() => window.temple.cancelRecovery());
+    return;
+  }
   const shouldStop = ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(currentState.status);
   if (!shouldStop) {
     await run(() => window.temple.toggleTunnel());
@@ -1061,9 +1065,11 @@ document.getElementById('exportJournalActivityButton').addEventListener('click',
     button.disabled = false;
   }
 });
-document.getElementById('exportLogsButton').addEventListener('click', async () => {
+document.getElementById('exportLogsButton').addEventListener('click', async ({ currentTarget: button }) => {
+  button.disabled = true;
   try { await window.temple.exportLogs(); }
   catch { elements.errorBanner.hidden = false; elements.errorBanner.textContent = 'Не удалось экспортировать журнал.'; }
+  finally { button.disabled = false; }
 });
 document.getElementById('revealButton').addEventListener('click', () => {
   const input = document.getElementById('subscriptionUrl');

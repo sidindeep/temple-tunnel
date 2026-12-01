@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const { loadTunnelController } = require('./support/load-tunnel-controller.cjs');
 const fs = require('node:fs');
 const fsp = require('node:fs/promises');
 const os = require('node:os');
@@ -24,6 +25,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
   if(hysteria)for(const profile of profiles)Object.assign(profile,{protocol:'hysteria2',transport:'hysteria2',password:'test',security:'tls',serverName:'example.com'});
   const context = vm.createContext({
     require(name) {
+      if (name === './tunnel-controller') return loadTunnelController(context);
       if(name==='node:timers/promises')return {setTimeout:(ms,...args)=>delay(seen.googleResults && ms===1500 ? 0 : ms,...args)};
       if(name==='node:os')return {...os,networkInterfaces:()=>seen.interfaces};
       if(name==='./windows-ipv6')return {detectWindowsIPv6:async()=>({disabled:ipv6Disabled,status:'read',components:ipv6Disabled?4294967295:0})};
@@ -71,7 +73,8 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
     setTimeout,clearTimeout,setInterval,clearInterval,AbortController,console,process,Buffer,
     __dirname:path.dirname(sourcePath),directory,profiles,strategy,seen,verifyError,verifyDelay
   });
-  vm.runInContext(fs.readFileSync(sourcePath,'utf8')+`
+  vm.runInContext(fs.readFileSync(sourcePath, 'utf8'), context);
+  context.runTunnelTest(`
     runtimeDir = () => directory;
     rulesPath = () => ({});
     servers = () => profiles;
@@ -82,7 +85,6 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
     validateCoreConfig = async () => {};
     let nextPort = 12345; allocateLoopbackPort = async () => nextPort++;
     waitForLocalPort = async () => {};
-    const verifyTunnel = waitForVerifiedTunnel;
     waitForVerifiedTunnel = async () => {seen.verified++;if(verifyDelay)await new Promise(resolve=>setTimeout(resolve,verifyDelay));if(verifyError)throw verifyError;return {status:'ok',ms:5,kind:'tunnel'};};
     state.mode='full';state.selectedServerId='a';state.activeSubscriptionId='sub';state.connectionStrategy=strategy;
     globalThis.start = startTunnel;globalThis.stop = stopTunnel;globalThis.disconnect = manualDisconnect;
@@ -90,7 +92,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
     globalThis.operationIds = () => ({tunnelOperationId,manualDisconnectId});
     globalThis.snapshot = () => ({status:state.status,selected:state.selectedServerId,error:state.error,
       recovery:automaticRecoveryActive,history:selectionHistory(),running:Boolean(coreProcess)});
-  `,context);
+  `);
   const source=fs.readFileSync(sourcePath,'utf8');
   vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('subscription:paste'"), source.indexOf("  ipcMain.handle('subscription:import-file'")),context);
   vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('update:check'"), source.indexOf("  ipcMain.handle('update:install'")),context);
@@ -103,7 +105,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
 test('clipboard import waits for Electron 44 and validates the plain text before returning it', async t => {
   const h = await harness();
   t.after(() => h.dispose());
-  const sender = vm.runInContext('mainWindow = { webContents: {} }; mainWindow.webContents', h.context);
+  const sender = h.context.runTunnelTest('mainWindow = { webContents: {} }; mainWindow.webContents');
   const paste = h.handlers['subscription:paste'];
   h.seen.clipboardText = '  https://example.com/sub  ';
   assert.equal(await paste({ sender: {} }), null);
@@ -118,7 +120,7 @@ test('online update downloads and launches only after affirmative confirmation',
   const h = await harness();
   t.after(() => h.dispose());
   h.seen.updateEvents = [];
-  const sender = vm.runInContext(`
+  const sender = h.context.runTunnelTest(`
     mainWindow = { webContents: { send() { seen.updateEvents.push('progress'); } } };
     signedUpdates = {
       checkOnline: async () => { seen.updateEvents.push('manifest'); return { status: 'available', version: '0.15.0', size: 1048576 }; },
@@ -130,7 +132,7 @@ test('online update downloads and launches only after affirmative confirmation',
       return 'installer';
     };
     mainWindow.webContents
-  `, h.context);
+  `);
   const check = h.handlers['update:check'];
   assert.equal(await check({ sender: {} }), null);
   assert.equal(await check({ sender }), 'Отменено.');
@@ -178,10 +180,10 @@ test('Windows with DisabledComponents FFFFFFFF connects using an IPv4 TUN', asyn
 });
 
 function fakeGuard(h, mode = 'session') {
-  vm.runInContext(`state.killSwitch='${mode}';seen.guardEvents=[];seen.guardActive=false;
+  h.context.runTunnelTest(`state.killSwitch='${mode}';seen.guardEvents=[];seen.guardActive=false;
     networkGuard={get active(){return seen.guardActive;},async apply(_state,_cores,tun){
       seen.guardEvents.push(tun || '-');if(seen.guardFailure)throw new Error('Firewall unavailable');seen.guardActive=true;
-    },async clear(){seen.guardEvents.push('clear');seen.guardActive=false;}};`,h.context);
+    },async clear(){seen.guardEvents.push('clear');seen.guardActive=false;}};`);
 }
 
 test('startup fixes direct DNS on the physical resolver with Kill switch on or off', async t => {
@@ -231,14 +233,37 @@ test('kill switch arms before core startup and survives a core failure',async()=
   try{
     await h.context.start();assert.equal(h.seen.guardActive,true);assert.equal(h.seen.guardEvents[0],'-');
     assert.ok(h.seen.guardEvents.some(value=>value.startsWith('temple-tun-')));
-    vm.runInContext("coreProcess.exitCode=1;coreProcess.emit('exit',1)",h.context);
+    h.context.runTunnelTest("coreProcess.exitCode=1;coreProcess.emit('exit',1)");
     assert.equal(h.seen.guardActive,true);
-    await vm.runInContext('manualDisconnect()',h.context);assert.equal(h.seen.guardActive,false);
+    await h.context.runTunnelTest('manualDisconnect()');assert.equal(h.seen.guardActive,false);
   }finally{await h.dispose();}
 });
+test('service restores the selected server after sing-box or Xray exit with protection held', async t => {
+  for (const engine of ['sing-box', 'xray']) {
+    const h = await harness({ strategy: 'manual', xhttp: engine === 'xray' });
+    t.after(() => h.dispose());
+    fakeGuard(h);
+    h.context.runTunnelTest("host.recoverLocalCore = true; state.selectedServerId = 'b'");
+    await h.context.start();
+    assert.equal(h.context.snapshot().status, 'connected');
+    const state = h.context.snapshot();
+    const child = engine === 'xray' ? 'xrayProcess' : 'coreProcess';
+    await h.context.runTunnelTest(`${child}.exitCode = 1; ${child}.emit('exit', 1); networkTransition`);
+    assert.equal(h.context.snapshot().status, 'reconnecting');
+    assert.equal(h.seen.guardActive, true);
+    await h.context.runTunnelTest('pollNetwork();');
+    await h.context.runTunnelTest('networkStableAt = 0; pollNetwork();');
+    assert.equal(h.context.snapshot().status, 'connected');
+    assert.equal(h.context.snapshot().selected, state.selected);
+    assert.ok(!h.seen.guardEvents.includes('clear'));
+    await h.context.disconnect();
+    assert.equal(h.seen.guardActive, false);
+  }
+});
+
 test('permanent kill switch remains armed after manual disconnect',async()=>{
   const h=await harness();fakeGuard(h,'always');
-  try{await h.context.start();await vm.runInContext('manualDisconnect()',h.context);assert.equal(h.seen.guardActive,true);assert.equal(h.seen.guardEvents.at(-1),'-');}
+  try{await h.context.start();await h.context.runTunnelTest('manualDisconnect()');assert.equal(h.seen.guardActive,true);assert.equal(h.seen.guardEvents.at(-1),'-');}
   finally{await h.dispose();}
 });
 test('firewall failure prevents starting an unprotected VPN',async()=>{
@@ -249,8 +274,8 @@ test('firewall failure prevents starting an unprotected VPN',async()=>{
 
 test('a verified TCP fallback starts Xray alongside the working TUN',async()=>{
  const h=await harness({realityXray:true});
- try{await h.context.start();assert.equal(h.context.snapshot().status,'connected');assert.equal(h.seen.tunStarts,2);assert.equal(vm.runInContext('activePool.bridgeIds.has(state.selectedServerId)',h.context),true);
- assert.equal(vm.runInContext('[...activePool.members.keys()].every(id=>activePool.bridgeIds.has(id))',h.context),true);}
+ try{await h.context.start();assert.equal(h.context.snapshot().status,'connected');assert.equal(h.seen.tunStarts,2);assert.equal(h.context.runTunnelTest('activePool.bridgeIds.has(state.selectedServerId)'),true);
+ assert.equal(h.context.runTunnelTest('[...activePool.members.keys()].every(id=>activePool.bridgeIds.has(id))'),true);}
  finally{await h.dispose();}
 });
 
@@ -261,7 +286,7 @@ test('Hysteria authenticates only in the main core and does not warm reserve ses
   assert.equal(h.context.snapshot().status,'connected');
   assert.deepEqual(h.seen.probes,[]);
   assert.equal(h.seen.tunStarts,1);assert.equal(h.seen.verified,1);
-  assert.equal(vm.runInContext('activePool.probePorts.size',h.context),0);
+  assert.equal(h.context.runTunnelTest('activePool.probePorts.size'),0);
   assert.equal(h.context.snapshot().history.lastSuccessfulId,'a');
  }finally{await h.dispose();}
 });
@@ -269,26 +294,26 @@ test('Hysteria authenticates only in the main core and does not warm reserve ses
 test('manual server outage preserves the TUN and recovers on the same server',async()=>{
  const h=await harness({hysteria:true,strategy:'manual'});
  try{
-  vm.runInContext("state.mode='bypass';state.bypassApplications=[{processName:'Tanki.exe'}]",h.context);
+  h.context.runTunnelTest("state.mode='bypass';state.bypassApplications=[{processName:'Tanki.exe'}]");
   await h.context.start();
-  vm.runInContext("globalThis.originalCore=coreProcess;scheduleFailover('server offline')",h.context);
+  h.context.runTunnelTest("globalThis.originalCore=coreProcess;scheduleFailover('server offline')");
   assert.equal(h.context.snapshot().status,'reconnecting');
   assert.equal(h.context.snapshot().running,true);
   assert.equal(h.seen.notices.length,1);
   assert.equal(h.seen.notices[0].title,'Соединение VPN потеряно');
   assert.match(h.seen.notices[0].body,/этого сервера/);
   h.seen.healthStatus='timeout';
-  await vm.runInContext('checkActiveTunnelHealth()',h.context);
+  await h.context.runTunnelTest('checkActiveTunnelHealth()');
   assert.equal(h.context.snapshot().status,'reconnecting');
   assert.equal(h.seen.notices.length,1);
-  assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
+  assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
   h.seen.healthStatus='ok';
-  await vm.runInContext('checkActiveTunnelHealth()',h.context);
+  await h.context.runTunnelTest('checkActiveTunnelHealth()');
   assert.equal(h.context.snapshot().status,'connected');
   assert.equal(h.context.snapshot().selected,'a');
   assert.equal(h.seen.tunStarts,1);
   assert.deepEqual(h.seen.switches,[]);
-  assert.equal(vm.runInContext('state.warning',h.context),'');
+  assert.equal(h.context.runTunnelTest('state.warning'),'');
   assert.equal(h.seen.notices.length,2);
   assert.equal(h.seen.notices[1].title,'VPN восстановлен');
   const profile = createHash('sha256').update('a').digest('hex').slice(0, 12);
@@ -301,12 +326,12 @@ test('stopping a retained tunnel cancels recovery and subsequent health checks',
  const h=await harness({hysteria:true,strategy:'manual'});
  try{
   await h.context.start();
-  vm.runInContext("scheduleFailover('server offline')",h.context);
+  h.context.runTunnelTest("scheduleFailover('server offline')");
   await h.context.stop({immediate:true});
-  await vm.runInContext('checkActiveTunnelHealth()',h.context);
+  await h.context.runTunnelTest('checkActiveTunnelHealth()');
   assert.equal(h.context.snapshot().status,'disconnected');
   assert.equal(h.context.snapshot().running,false);
-  assert.equal(vm.runInContext('awaitingServerRecovery',h.context),false);
+  assert.equal(h.context.runTunnelTest('awaitingServerRecovery'),false);
   assert.equal(h.seen.notices.length,1);
  }finally{await h.dispose();}
 });
@@ -315,7 +340,7 @@ test('manual core exit reports VPN stopped before cleanup clears notices',async(
  const h=await harness({hysteria:true,strategy:'manual'});
  try{
   await h.context.start();
-  vm.runInContext("coreProcess.exitCode=1;coreProcess.emit('exit',1)",h.context);
+  h.context.runTunnelTest("coreProcess.exitCode=1;coreProcess.emit('exit',1)");
   await delay(30);
   assert.equal(h.context.snapshot().status,'error');
   assert.equal(h.seen.notices.length,1);
@@ -327,7 +352,7 @@ test('manual core exit reports VPN stopped before cleanup clears notices',async(
 test('mixed subscriptions can fall back to Hysteria without a disposable session',async()=>{
  const h=await harness({allOffline:true});
  try{
-  vm.runInContext("Object.assign(profiles[1],{protocol:'hysteria2',transport:'hysteria2',password:'test',security:'tls',serverName:'example.com'})",h.context);
+  h.context.runTunnelTest("Object.assign(profiles[1],{protocol:'hysteria2',transport:'hysteria2',password:'test',security:'tls',serverName:'example.com'})");
   await h.context.start();
   assert.equal(h.context.snapshot().status,'connected');
   assert.equal(h.context.snapshot().selected,'b');
@@ -338,7 +363,7 @@ test('mixed subscriptions can fall back to Hysteria without a disposable session
 test('stopping during Hysteria main verification cannot publish a late success',async()=>{
  const h=await harness({hysteria:true});
  try{
-  vm.runInContext('waitForVerifiedTunnel=async()=>{seen.verified++;await new Promise(resolve=>setTimeout(resolve,100));return {status:"ok",ms:5}}',h.context);
+  h.context.runTunnelTest('waitForVerifiedTunnel=async()=>{seen.verified++;await new Promise(resolve=>setTimeout(resolve,100));return {status:"ok",ms:5}}');
   const pending=h.context.start();
   while(!h.seen.verified)await delay(1);
   assert.equal(h.context.snapshot().status,'connecting');
@@ -375,13 +400,13 @@ test('outage schedules a quick retry and stop cancels the pending retry',async()
   try {
     await h.context.start();
     assert.equal(h.context.snapshot().status,'reconnecting');
-    const remaining=vm.runInContext('networkRetryAt-Date.now()',h.context);
+    const remaining=h.context.runTunnelTest('networkRetryAt-Date.now()');
     assert.ok(remaining>1500 && remaining<=2000);
-    assert.equal(vm.runInContext('networkRetryAttempt',h.context),1);
+    assert.equal(h.context.runTunnelTest('networkRetryAttempt'),1);
     await h.context.stop({immediate:true});
-    assert.equal(vm.runInContext('networkRetryAt',h.context),0);
-    assert.equal(vm.runInContext('networkRetryAttempt',h.context),0);
-    assert.equal(vm.runInContext('networkReconnect',h.context),false);
+    assert.equal(h.context.runTunnelTest('networkRetryAt'),0);
+    assert.equal(h.context.runTunnelTest('networkRetryAttempt'),0);
+    assert.equal(h.context.runTunnelTest('networkReconnect'),false);
     assert.equal(h.context.snapshot().status,'disconnected');
   } finally {await h.dispose();}
 });
@@ -398,7 +423,7 @@ test('the recovery button stops retries when no candidate is reachable', async t
   assert.equal(state.recovering, false);
   assert.equal(state.retryAt, 0);
   assert.match(state.warning, /остановлено пользователем/);
-  await vm.runInContext('pollNetwork()', h.context);
+  await h.context.runTunnelTest('pollNetwork()');
   assert.equal(h.seen.probes.length, probeCount);
   assert.equal(h.seen.tunStarts, 0);
 });
@@ -406,11 +431,11 @@ test('the recovery button stops retries when no candidate is reachable', async t
 test('successful connection resets accumulated retry delay',async()=>{
   const h=await harness();
   try {
-    vm.runInContext('networkRetryAttempt=3;networkRetryAt=Date.now()+15000',h.context);
+    h.context.runTunnelTest('networkRetryAttempt=3;networkRetryAt=Date.now()+15000');
     await h.context.start({retry:true});
     assert.equal(h.context.snapshot().status,'connected');
-    assert.equal(vm.runInContext('networkRetryAttempt',h.context),0);
-    assert.equal(vm.runInContext('networkRetryAt',h.context),0);
+    assert.equal(h.context.runTunnelTest('networkRetryAttempt'),0);
+    assert.equal(h.context.runTunnelTest('networkRetryAt'),0);
   } finally {await h.dispose();}
 });
 
@@ -460,11 +485,11 @@ test('local TUN error stops without cycling through more VPN servers',async()=>{
 test('stale cleanup without a config cannot delete a newer runtime config',async()=>{
   const h=await harness();
   try {
-    await vm.runInContext(`(async()=>{
+    await h.context.runTunnelTest(`(async()=>{
       coreConfigPath=path.join(directory,'new.json');await fsp.writeFile(coreConfigPath,'{}');
       await removeRuntimeConfig(undefined);
       globalThis.configSurvived=await fsp.readFile(coreConfigPath,'utf8');
-    })()`,h.context);
+    })()`);
     assert.equal(h.context.configSurvived,'{}');
   } finally {await h.dispose();}
 });
@@ -517,10 +542,10 @@ test('manual stop during a core update cannot reconnect the VPN later',async()=>
   const h=await harness({verifyDelay:80});
   try {
     await h.context.start();
-    vm.runInContext(`checkCoreUpdate=async()=>{};signedUpdates={
+    h.context.runTunnelTest(`checkCoreUpdate=async()=>{};signedUpdates={
       activate:async generation=>generation,
       rollbackCores:async()=>{seen.rollbacks=(seen.rollbacks||0)+1;return null;}
-    };`,h.context);
+    };`);
     const pending=h.context.activateUpdate({id:'new',directory:h.context.directory,manifest:{kind:'cores'}});
     while(h.seen.tunStarts<2)await delay(1);
     await h.context.disconnect();
@@ -537,12 +562,12 @@ test('manual stop during a settings write prevents the late restart',async()=>{
   const h=await harness();
   try {
     await h.context.start();
-    vm.runInContext('saveState = () => new Promise(resolve => { globalThis.releaseSave = resolve; })',h.context);
+    h.context.runTunnelTest('saveState = () => new Promise(resolve => { globalThis.releaseSave = resolve; })');
     const pending=h.handlers['settings:update'](null,{mode:'bypass'});
     assert.equal(typeof h.context.releaseSave,'function');
     await h.context.disconnect();
     h.context.releaseSave();
-    vm.runInContext('saveState = async () => {}',h.context);
+    h.context.runTunnelTest('saveState = async () => {}');
     await pending;
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.tunStarts,1);
@@ -554,14 +579,14 @@ test('manual stop during subscription selection prevents the late restart',async
   try {
     await h.context.start();
     const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
-    vm.runInContext(source.slice(source.indexOf('async function selectSubscription('),source.indexOf('async function refreshSubscription(')),h.context);
-    vm.runInContext(`subscriptions=()=>[{id:'sub',servers:profiles},{id:'other',servers:profiles}];
-      saveState=()=>new Promise(resolve=>{globalThis.releaseSave=resolve;});`,h.context);
+    vm.runInContext(source.slice(source.indexOf('async function selectSubscription('),source.indexOf('async function refreshSubscription(')), h.context);
+    h.context.runTunnelTest(`subscriptions=()=>[{id:'sub',servers:profiles},{id:'other',servers:profiles}];
+      saveState=()=>new Promise(resolve=>{globalThis.releaseSave=resolve;});`);
     const pending=h.context.selectSubscription('other');
     assert.equal(typeof h.context.releaseSave,'function');
     await h.context.disconnect();
     h.context.releaseSave();
-    vm.runInContext('saveState=async()=>{}',h.context);
+    h.context.runTunnelTest('saveState=async()=>{}');
     await pending;
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.tunStarts,1);
@@ -573,7 +598,7 @@ test('deleting the final subscription clears session protection',async()=>{
   try {
     await h.context.start();
     const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
-    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
+    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.guardActive,false);
@@ -585,7 +610,7 @@ test('deleting the final subscription retains permanent protection',async()=>{
   try {
     await h.context.start();
     const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
-    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
+    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.guardActive,true);
@@ -597,8 +622,8 @@ test('failed session cleanup is reported after deleting the final subscription',
   try {
     await h.context.start();
     const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
-    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
-    vm.runInContext('networkGuard.clear=async()=>{throw Error("Firewall cleanup failed");}',h.context);
+    vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
+    h.context.runTunnelTest('networkGuard.clear=async()=>{throw Error("Firewall cleanup failed");}');
     await assert.rejects(h.context.deleteSubscription('sub'),/Firewall cleanup failed/);
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.guardActive,true);
@@ -643,13 +668,13 @@ test('switching a prepared server keeps the WFP rules for the running TUN', asyn
   const h = await harness();
   t.after(() => h.dispose());
   h.seen.guardCommands = [];
-  vm.runInContext(`
+  h.context.runTunnelTest(`
     state.killSwitch = 'session';
     networkGuard = createGuard('guard', async (_exe, args) => {
       seen.guardCommands.push(args[0]);
       return { stdout: 'active' };
     });
-  `, h.context);
+  `);
   await h.context.start();
   const guardStart = h.seen.guardCommands.length;
   const result = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
@@ -681,7 +706,7 @@ test('an unavailable prepared server leaves the working selector and saved prefe
 test('an unprepared XHTTP server is checked through the physical interface before replacing the working VPN', async t => {
   const h = await harness();
   t.after(() => h.dispose());
-  vm.runInContext("profiles.find(profile => profile.id === 'c').transport = 'xhttp'", h.context);
+  h.context.runTunnelTest("profiles.find(profile => profile.id === 'c').transport = 'xhttp'");
   await h.context.start();
   const previous = h.context.snapshot().selected;
   h.seen.probes.length = 0;
@@ -715,7 +740,7 @@ test('a failed verification after changing the selector restores the working ser
   t.after(() => h.dispose());
   await h.context.start();
   const previous = h.context.snapshot().selected;
-  vm.runInContext("waitForVerifiedTunnel = async () => { throw new Error('temporary timeout'); }", h.context);
+  h.context.runTunnelTest("waitForVerifiedTunnel = async () => { throw new Error('temporary timeout'); }");
   const state = await h.handlers['settings:update'](null, { selectedServerId: 'c' });
 
   assert.deepEqual(h.seen.switches, ['c', previous]);
@@ -760,30 +785,30 @@ test('reserve check uses existing core, preserves active server and does not wri
   const h=await harness();
   try {
     await h.context.start();const saves=h.seen.saves;
-    await vm.runInContext('checkPreparedReserve()',h.context);
+    await h.context.runTunnelTest('checkPreparedReserve()');
     assert.equal(h.seen.reserveChecks,1);assert.equal(h.seen.tunStarts,1);assert.equal(h.seen.saves,saves);
     assert.equal(h.context.snapshot().selected,'b');assert.equal(h.seen.switches.length,0);
-    assert.equal(vm.runInContext("activePool.checks.get('c').status",h.context),'ok');
+    assert.equal(h.context.runTunnelTest("activePool.checks.get('c').status"),'ok');
   }finally{await h.dispose();}
 });
 
 test('a stopped standby Xray does not tear down a healthy native connection',async()=>{
   const h=await harness({xhttp:true});
   try {
-    vm.runInContext("profiles.find(p=>p.id==='c').transport='tcp'",h.context);
+    h.context.runTunnelTest("profiles.find(p=>p.id==='c').transport='tcp'");
     await h.context.start();
     await h.handlers['settings:update'](null,{selectedServerId:'c'});
-    vm.runInContext("xrayProcess.exitCode=0;xrayProcess.emit('exit',0)",h.context);
+    h.context.runTunnelTest("xrayProcess.exitCode=0;xrayProcess.emit('exit',0)");
     assert.equal(h.context.snapshot().status,'connected');assert.equal(h.context.snapshot().running,true);
     assert.equal(h.seen.tunStarts,2);
-    assert.equal(vm.runInContext("activePool.members.has('b')",h.context),false);
+    assert.equal(h.context.runTunnelTest("activePool.members.has('b')"),false);
   }finally{await h.dispose();}
 });
 
 test('manual stop cancels a pending reserve check without late state updates',async()=>{
   const h=await harness({reserveDelay:1000});
   try {
-    await h.context.start();const pending=vm.runInContext('checkPreparedReserve()',h.context);
+    await h.context.start();const pending=h.context.runTunnelTest('checkPreparedReserve()');
     while(!h.seen.reserveChecks)await delay(1);
     await h.context.stop();await pending;
     assert.equal(h.context.snapshot().status,'disconnected');assert.equal(h.seen.tunStarts,1);
@@ -810,7 +835,7 @@ test('DNS and domain settings rebuild the running tunnel and reject invalid edit
     const saves=h.seen.saves;
     await assert.rejects(h.handlers['settings:update'](null,{dnsPreset:'google',customRouting:{proxy:'https://invalid.example'}}));
     assert.equal(h.seen.saves,saves);assert.equal(h.seen.tunStarts,2);
-    assert.equal(vm.runInContext('state.dnsPreset',h.context),'cloudflare');
+    assert.equal(h.context.runTunnelTest('state.dnsPreset'),'cloudflare');
   }finally{await h.dispose();}
 });
 
@@ -822,7 +847,7 @@ test('offline connection waits without probing or penalizing servers; manual sto
     assert.equal(h.context.snapshot().status,'reconnecting');
     assert.equal(h.seen.probes.length,0);
     await h.context.stop();h.seen.online=true;
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.seen.tunStarts,0);
   }finally{await h.dispose();}
@@ -832,11 +857,11 @@ test('sleep cancels active TUN and wake restores a verified connection',async()=
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('networkSuspended=true; pauseForNetwork()',h.context);
+    await h.context.runTunnelTest('networkSuspended=true; pauseForNetwork()');
     assert.equal(h.context.snapshot().status,'reconnecting');
     assert.equal(h.context.snapshot().history.history.b.failures,0);
-    await vm.runInContext('networkSuspended=false; pollNetwork()',h.context);
-    await vm.runInContext('networkStableAt=0; pollNetwork()',h.context);
+    await h.context.runTunnelTest('networkSuspended=false; pollNetwork()');
+    await h.context.runTunnelTest('networkStableAt=0; pollNetwork()');
     assert.equal(h.context.snapshot().status,'connected');
     assert.equal(h.context.snapshot().selected,'b');
   }finally{await h.dispose();}
@@ -845,7 +870,7 @@ test('network change records the reconnect cause before stopping the tunnel',asy
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext("pauseForNetwork('interfaces')",h.context);
+    await h.context.runTunnelTest("pauseForNetwork('interfaces')");
     assert.equal(h.context.snapshot().status,'reconnecting');
     assert.ok(h.seen.logs.some(message=>message.includes('смена сетевых интерфейсов')));
     assert.ok(h.seen.logs.some(message=>message.includes('Туннель остановлен')));
@@ -856,20 +881,20 @@ test('adding and removing another VPN adapter preserves the same healthy TUN pro
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork();globalThis.originalCore=coreProcess',h.context);
+    await h.context.runTunnelTest('pollNetwork();globalThis.originalCore=coreProcess');
     const initialStarts=h.seen.tunStarts;
     h.seen.interfaces['Kerio Virtual Network']=[{family:'IPv4',internal:false,address:'198.51.100.10',mac:'02:00:00:00:00:02'}];
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.seen.healthChecks,0);
-    assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
-    await vm.runInContext('networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
+    await h.context.runTunnelTest('networkStableAt=Date.now()-2001;pollNetwork()');
     delete h.seen.interfaces['Kerio Virtual Network'];
-    await vm.runInContext('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()');
     assert.equal(h.seen.healthChecks,2);
     assert.equal(h.seen.tunStarts,initialStarts);
     assert.equal(h.context.snapshot().status,'connected');
-    assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
-    assert.equal(vm.runInContext('networkReconnect',h.context),false);
+    assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
+    assert.equal(h.context.runTunnelTest('networkReconnect'),false);
     assert.ok(h.seen.logs.some(message=>message.includes('действующий туннель сохранён')));
     assert.equal(h.seen.logs.some(message=>message.includes('Туннель остановлен')),false);
   }finally{await h.dispose();}
@@ -879,30 +904,30 @@ test('a physical network address change retains a tunnel that still passes the p
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork();globalThis.originalCore=coreProcess',h.context);
+    await h.context.runTunnelTest('pollNetwork();globalThis.originalCore=coreProcess');
     h.seen.interfaces.Ethernet[0].address='192.0.2.11';
-    await vm.runInContext('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()');
     assert.equal(h.seen.healthChecks,1);
     assert.equal(h.seen.tunStarts,1);
     assert.equal(h.context.snapshot().status,'connected');
-    assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
+    assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
   }finally{await h.dispose();}
 });
 
 test('network changes during startup do not abort the final connection verification',async()=>{
   const h=await harness({hysteria:true,strategy:'manual',verifyDelay:60});
   try {
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     const pending=h.context.start();
     for(let attempt=0;attempt<30 && !h.seen.verified;attempt++)await delay(5);
     assert.equal(h.seen.verified,1);
     h.seen.interfaces['Kerio Virtual Network']=[{family:'IPv4',internal:false,address:'198.51.100.10'}];
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     await pending;
     assert.equal(h.context.snapshot().status,'connected');
     assert.equal(h.seen.tunStarts,1);
     assert.equal(h.seen.healthChecks,0);
-    assert.equal(vm.runInContext('networkReconnect',h.context),false);
+    assert.equal(h.context.runTunnelTest('networkReconnect'),false);
   }finally{await h.dispose();}
 });
 
@@ -910,14 +935,14 @@ test('a brief outage after another VPN starts is confirmed before any TUN is sto
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork();globalThis.originalCore=coreProcess',h.context);
+    await h.context.runTunnelTest('pollNetwork();globalThis.originalCore=coreProcess');
     h.seen.interfaces['Kerio Virtual Network']=[{family:'IPv4',internal:false,address:'198.51.100.10'}];
     h.seen.healthResults=['timeout','ok'];
-    await vm.runInContext('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()');
     assert.equal(h.seen.healthChecks,2);
     assert.equal(h.seen.tunStarts,1);
     assert.equal(h.context.snapshot().status,'connected');
-    assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
+    assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
     assert.equal(h.seen.logs.some(message=>message.includes('Туннель остановлен')),false);
   }finally{await h.dispose();}
 });
@@ -926,19 +951,19 @@ test('a confirmed failure on a settled changed network pauses and restores a ver
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     h.seen.now=Date.now();
-    vm.runInContext('Date.now=()=>seen.now',h.context);
+    h.context.runTunnelTest('Date.now=()=>seen.now');
     h.seen.interfaces.Ethernet[0].address='192.0.2.11';
     h.seen.healthResults=['timeout','timeout'];
     h.seen.healthClockAdvances=[0,10001];
-    await vm.runInContext('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork();networkStableAt=Date.now()-2001;pollNetwork()');
     assert.equal(h.context.snapshot().status,'reconnecting');
     assert.equal(h.context.snapshot().running,false);
     assert.equal(h.seen.healthChecks,2);
-    assert.equal(vm.runInContext('networkReconnect',h.context),true);
+    assert.equal(h.context.runTunnelTest('networkReconnect'),true);
     assert.ok(h.seen.logs.some(message=>message.includes('недоступен в течение 10 секунд')));
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.context.snapshot().status,'connected');
     assert.equal(h.seen.tunStarts,2);
     assert.equal(h.seen.verified,2);
@@ -949,24 +974,24 @@ test('overlapping polls reuse the network check and manual disconnect invalidate
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     h.seen.interfaces['Kerio Virtual Network']=[{family:'IPv4',internal:false,address:'198.51.100.10'}];
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     h.seen.healthDelay=60;
     h.seen.healthStatus='timeout';
-    const pending=vm.runInContext('networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    const pending=h.context.runTunnelTest('networkStableAt=Date.now()-2001;pollNetwork()');
     await delay(5);
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.seen.healthChecks,1);
     await h.context.disconnect();
     await pending;
     h.seen.healthStatus='ok';
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.context.snapshot().status,'disconnected');
     assert.equal(h.context.snapshot().running,false);
     assert.equal(h.seen.tunStarts,1);
-    assert.equal(vm.runInContext('networkReconnect',h.context),false);
-    assert.equal(vm.runInContext('healthCheckInFlight',h.context),false);
+    assert.equal(h.context.runTunnelTest('networkReconnect'),false);
+    assert.equal(h.context.runTunnelTest('healthCheckInFlight'),false);
   }finally{await h.dispose();}
 });
 
@@ -974,22 +999,22 @@ test('a newer adapter change invalidates a failed check of the previous network'
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork();globalThis.originalCore=coreProcess',h.context);
+    await h.context.runTunnelTest('pollNetwork();globalThis.originalCore=coreProcess');
     h.seen.interfaces['Kerio Virtual Network']=[{family:'IPv4',internal:false,address:'198.51.100.10'}];
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     h.seen.healthDelay=60;
     h.seen.healthStatus='timeout';
-    const pending=vm.runInContext('networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    const pending=h.context.runTunnelTest('networkStableAt=Date.now()-2001;pollNetwork()');
     await delay(5);
     delete h.seen.interfaces['Kerio Virtual Network'];
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     await pending;
     h.seen.healthStatus='ok';
-    await vm.runInContext('networkStableAt=Date.now()-2001;pollNetwork()',h.context);
+    await h.context.runTunnelTest('networkStableAt=Date.now()-2001;pollNetwork()');
     assert.equal(h.seen.healthChecks,2);
     assert.equal(h.seen.tunStarts,1);
     assert.equal(h.context.snapshot().status,'connected');
-    assert.equal(vm.runInContext('coreProcess===originalCore',h.context),true);
+    assert.equal(h.context.runTunnelTest('coreProcess===originalCore'),true);
     assert.equal(h.seen.logs.some(message=>message.includes('Туннель остановлен')),false);
   }finally{await h.dispose();}
 });
@@ -998,10 +1023,10 @@ test('an offline signal still pauses immediately even when an adapter recheck is
   const h=await harness();
   try {
     await h.context.start();
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     h.seen.interfaces.Ethernet[0].address='192.0.2.11';
     h.seen.online=false;
-    await vm.runInContext('pollNetwork()',h.context);
+    await h.context.runTunnelTest('pollNetwork()');
     assert.equal(h.context.snapshot().status,'reconnecting');
     assert.equal(h.context.snapshot().running,false);
     assert.equal(h.seen.healthChecks,0);
@@ -1030,7 +1055,7 @@ test('stop during an outstanding hot switch cancels it without restarting TUN',a
   const h=await harness({switchDelay:1000});
   try {
     await h.context.start();
-    vm.runInContext("state.selectedServerId='c'",h.context);
+    h.context.runTunnelTest("state.selectedServerId='c'");
     const pending=h.context.start();
     while(!h.seen.switches.length)await delay(1);
     await h.context.stop();await pending;
@@ -1042,7 +1067,7 @@ test('stop during an outstanding hot switch cancels it without restarting TUN',a
 test('hot switch logs the target and failed probes before reporting verified recovery', async t => {
   const h = await harness();
   t.after(() => h.dispose());
-  vm.runInContext("profiles.find(profile => profile.id === 'c').transport = 'ws'", h.context);
+  h.context.runTunnelTest("profiles.find(profile => profile.id === 'c').transport = 'ws'");
   await h.context.start();
   h.seen.logs.length = 0;
   h.seen.healthResults = [
@@ -1050,7 +1075,7 @@ test('hot switch logs the target and failed probes before reporting verified rec
     { status: 'error', kind: 'dns' },
     { status: 'ok', kind: 'tunnel', ms: 5 }
   ];
-  vm.runInContext("state.selectedServerId = 'c'; waitForVerifiedTunnel = verifyTunnel", h.context);
+  h.context.runTunnelTest("state.selectedServerId = 'c'; waitForVerifiedTunnel = verifyTunnel");
   await h.context.start();
 
   const profile = createHash('sha256').update('c').digest('hex').slice(0, 12);

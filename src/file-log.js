@@ -31,11 +31,11 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
   await fs.mkdir(directory, { recursive: true });
   const keyFile = path.join(directory, 'journal-key.dpapi');
   let key;
-  try { key = Buffer.from(unprotect(await fs.readFile(keyFile)), 'base64'); }
+  try { key = Buffer.from(String(await unprotect(await fs.readFile(keyFile))), 'base64'); }
   catch (error) {
     if (error.code !== 'ENOENT') throw new Error('Не удалось открыть ключ журнала.');
     key = crypto.randomBytes(32);
-    await fs.writeFile(keyFile, protect(key.toString('base64')), { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(keyFile, await protect(key.toString('base64')), { flag: 'wx', mode: 0o600 });
   }
   if (key.length !== 32) throw new Error('Неверный ключ журнала.');
   const file = path.join(directory, 'temple-tunnel.enc');

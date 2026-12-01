@@ -8,7 +8,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { buildConfig } = require('./singbox');
 const { reserveLoopbackPort } = require('./loopback-port');
 const { buildXrayConfig } = require('./xray');
-const { checkTunnelConnectivity, probeStaggerMs } = require('./latency');
+const { checkTunnelConnectivity, measureTunnelLatency, probeStaggerMs } = require('./latency');
 const { connectionError, classifyConnectionError } = require('./connection-errors');
 
 function assertActive(signal) {
@@ -49,7 +49,7 @@ function portReady(port, signal) {
 }
 
 async function probeServerOnce(server, executable, xrayExecutable, { signal, timeoutMs = 8000, onStage = () => {},
-  spawnProcess = spawn, withProxy, upstreamInterface } = {}) {
+  spawnProcess = spawn, withProxy, upstreamInterface, proxyCredentials } = {}) {
   const controller = new AbortController();
   const abort = () => controller.abort();
   signal?.addEventListener('abort', abort, { once: true });
@@ -115,6 +115,7 @@ async function probeServerOnce(server, executable, xrayExecutable, { signal, tim
     }
     const config = buildConfig({ server: resolved, applications: [], mode: 'full', healthPort: port, bridgePort, upstreamInterface });
     config.inbounds = config.inbounds.filter(item => item.tag === 'health-in');
+    if (proxyCredentials) config.inbounds[0].users = [proxyCredentials];
     const file = path.join(directory, 'config.json');
     await fs.writeFile(file, JSON.stringify(config), { mode: 0o600 });
     const child = start(executable, ['run', '-c', file]);
@@ -122,7 +123,9 @@ async function probeServerOnce(server, executable, xrayExecutable, { signal, tim
     stage('proxy-ready');
     const staggerMs = probeStaggerMs(server);
     const probeBudgetMs = staggerMs ? timeoutMs - (Date.now() - startedAt) : timeoutMs;
-    const result = await checkTunnelConnectivity(port, Math.min(5000, probeBudgetMs), undefined, controller.signal, { staggerMs });
+    const probe = proxyCredentials
+      ? (...args) => measureTunnelLatency(...args, proxyCredentials) : undefined;
+    const result = await checkTunnelConnectivity(port, Math.min(5000, probeBudgetMs), probe, controller.signal, { staggerMs });
     if (coreError) throw coreError;
     if (result.status === 'cancelled') assertActive(controller.signal);
     stage('tls-check');

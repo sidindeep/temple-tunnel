@@ -6,13 +6,14 @@ const { setTimeout: delay } = require('node:timers/promises');
 const { summarize } = require('./speed-metrics');
 const { runSpeedPhase } = require('./speed-phase');
 const config = require('./speed-test-config');
+const { proxyAuthorization } = require('./latency');
 function summary(samples) {
   const sorted = [...samples].sort((a,b) => a-b);
   const stats = summarize(sorted);
   return { count: stats.count, minMs: stats.min, maxMs: stats.max, medianMs: stats.median,
     p95Ms: stats.p95, spreadMs: stats.spread };
 }
-function createClient(proxyPort, signal, connectHost, { mode = 'full', onProgress = () => {}, endpointUrl = config.endpoint } = {}) {
+function createClient(proxyPort, signal, connectHost, { mode = 'full', onProgress = () => {}, endpointUrl = config.endpoint, proxyCredentials } = {}) {
   if (!Number.isInteger(proxyPort) || proxyPort < 1 || proxyPort > 65535) throw new Error('Локальный прокси недоступен.');
   const endpoint = new URL(endpointUrl);
   if (endpoint.protocol !== 'https:') throw new Error('Для проверки требуется HTTPS.');
@@ -28,7 +29,8 @@ function createClient(proxyPort, signal, connectHost, { mode = 'full', onProgres
       let settled = false;
       const done = (error, socket) => { if (settled) return; settled = true; callback(error, socket); };
       const connect = http.request({ hostname: '127.0.0.1', port: proxyPort, method: 'CONNECT',
-        path: `${connectHost}:443`, agent: false });
+        path: `${connectHost}:443`, agent: false,
+        headers: proxyCredentials ? { 'Proxy-Authorization': proxyAuthorization(proxyCredentials) } : undefined });
       pending.add(connect);
       const timer = setTimeout(() => connect.destroy(new Error('CONNECT_TIMEOUT')), 5000);
       connect.on('error', error => { clearTimeout(timer); pending.delete(connect); done(error); });
@@ -149,5 +151,5 @@ function createClient(proxyPort, signal, connectHost, { mode = 'full', onProgres
   }
   return { measure };
 }
-const measureSpeed = ({ proxyPort, signal, mode, onProgress }) => createClient(proxyPort, signal, undefined, { mode, onProgress }).measure();
+const measureSpeed = ({ proxyPort, signal, mode, onProgress, proxyCredentials }) => createClient(proxyPort, signal, undefined, { mode, onProgress, proxyCredentials }).measure();
 module.exports = { createClient, measureSpeed };

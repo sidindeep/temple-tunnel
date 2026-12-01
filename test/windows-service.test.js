@@ -1,0 +1,217 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const { VERSION, normalizeRequest } = require('../src/windows-service/protocol');
+const { createServiceRuntime } = require('../src/windows-service/runtime');
+
+const first = 'a'.repeat(24);
+const second = 'b'.repeat(24);
+const request = (command, data) => ({ version: VERSION, command, ...data });
+const connect = () => request('connect', {
+  settings: {
+    mode: 'selected', connectionStrategy: 'manual', russianSitesViaVpn: true, killSwitch: 'session',
+    ipv6Policy: 'block', dnsPolicy: 'routing', dnsPreset: 'legacy',
+    selectedApplications: [{ processName: 'Browser.exe', path: 'C:\\Apps\\Browser.exe' }]
+  },
+  serverId: first,
+  servers: [first, second].map(id => ({
+    id, protocol: 'vless', security: 'none', transport: 'tcp',
+    host: 'vpn.example', port: 443, uuid: '97c75d14-033c-42d7-a317-4bdb795ab25b'
+  }))
+});
+
+test('service projects typed settings and profiles without privileged file and command options', () => {
+  const raw = connect();
+  raw.settings.runtimeDir = 'C:\\Untrusted';
+  raw.servers[0].resolvedAddress = '127.0.0.1';
+  raw.servers[0].connectionEngine = 'xray';
+  const result = normalizeRequest(raw);
+  assert.equal(result.settings.runtimeDir, undefined);
+  assert.equal(result.servers[0].connectionEngine, undefined);
+  assert.equal(result.servers[0].resolvedAddress, undefined);
+  assert.deepEqual(result.settings.selectedApplications, raw.settings.selectedApplications);
+});
+
+test('service refuses arbitrary commands, nested Xray config and nonlocal executable paths', () => {
+  assert.throws(() => normalizeRequest(request('exec', { args: ['powershell'] })));
+  const extra = connect();
+  extra.servers[0].xhttpExtra = { downloadSettings: { sockopt: { mark: 7 } } };
+  assert.throws(() => normalizeRequest(extra));
+  extra.servers[0].transport = 'xhttp';
+  assert.throws(() => normalizeRequest(extra));
+  extra.servers[0].xhttpExtra = { downloadSettings: { tlsSettings: { certificates: [{ certificateFile: 'C:\\private.pem' }] } } };
+  assert.throws(() => normalizeRequest(extra));
+  for (const invalid of ['\\\\server\\share\\Browser.exe', 'C:\\Apps\\..\\Browser.exe', 'C:\\Apps\\Browser.exe:stream']) {
+    const raw = connect();
+    raw.settings.selectedApplications[0].path = invalid;
+    assert.throws(() => normalizeRequest(raw));
+  }
+  const duplicate = connect();
+  duplicate.servers[1].id = first;
+  assert.throws(() => normalizeRequest(duplicate));
+});
+
+test('service preserves supported XHTTP extra, including split TLS downloads', () => {
+  const raw = connect();
+  const profile = raw.servers[0];
+  profile.transport = 'xhttp';
+  profile.xhttpExtra = { xPaddingBytes: '100-1000', xmux: { maxConcurrency: 8 },
+    downloadSettings: { address: 'cdn.example', port: 443, network: 'xhttp', security: 'tls',
+      tlsSettings: { serverName: 'cdn.example', alpn: ['h2'] }, xhttpSettings: { path: '/download' } } };
+  assert.deepEqual(normalizeRequest(raw).servers[0].xhttpExtra, profile.xhttpExtra);
+});
+
+function controllerFixture({ occupied = false, foreign = false, stored = null } = {}) {
+  const actions = [];
+  let guardActive = occupied;
+  const store = {
+    async owner() { return '97c75d14-033c-42d7-a317-4bdb795ab25b'; },
+    async load() { return stored; },
+    async save(value) { stored = value; actions.push('save'); },
+    async clear() { stored = null; actions.push('clear'); }
+  };
+  const runtime = createServiceRuntime('C:\\Protected', (state, host) => ({
+    async initializeGuard(_executable, owner) {
+      assert.equal(owner, await store.owner());
+      actions.push('guard');
+      return foreign ? 'GUARD_FOREIGN' : undefined;
+    },
+    guardKnown: () => !foreign,
+    guardActive: () => guardActive,
+    recovering: () => false,
+    retryAt: () => 0,
+    isTunnelActive: () => state.status !== 'disconnected',
+    startMonitoring() { actions.push('monitor'); },
+    async startTunnel() {
+      actions.push(state.selectedServerId);
+      state.status = 'connected';
+      guardActive = state.killSwitch !== 'off';
+      assert.equal(host.servers().length, 2);
+      host.log('Connected to private server', 'connected');
+      await host.saveState();
+    },
+    beginServerSwitch: () => () => {},
+    validateGuardSettings() {},
+    async applyGuardSettings(settings, running) {
+      guardActive = settings.killSwitch === 'always' || (running && settings.killSwitch === 'session');
+      actions.push('apply:' + settings.killSwitch);
+    },
+    verifyServerBeforeSwitch: async server => server.id === second,
+    async manualDisconnect() {
+      state.status = 'disconnected';
+      guardActive = state.killSwitch === 'always';
+      actions.push('disconnect');
+    },
+    async beginShutdown() { actions.push('begin-shutdown'); },
+    async shutdown() { actions.push('shutdown'); },
+    finishShutdown() { actions.push('finish-shutdown'); }
+  }), store);
+  return { runtime, actions };
+}
+
+test('service owns the session across independent commands and releases session protection on disconnect', async () => {
+  const { runtime, actions } = controllerFixture();
+  await runtime.initialize();
+  let reply = await runtime.dispatch(connect());
+  assert.equal(reply.result.status, 'connected');
+  assert.equal(reply.result.guardActive, true);
+  reply = await runtime.dispatch(request('status'));
+  assert.equal(reply.result.serverId, first);
+  reply = await runtime.dispatch(connect());
+  assert.equal(reply.error, 'disconnect-first');
+  reply = await runtime.dispatch(request('switch', { serverId: second }));
+  assert.equal(reply.result.serverId, second);
+  reply = await runtime.dispatch(request('disconnect'));
+  assert.equal(reply.result.guardActive, false);
+  await runtime.shutdown();
+  assert.deepEqual(actions, ['guard', 'monitor', 'save', first, 'save', second, 'save',
+    'clear', 'disconnect', 'clear', 'begin-shutdown', 'shutdown', 'finish-shutdown']);
+});
+
+test('service applies routing edits during an active session and persists permanent protection without a session', async () => {
+  const { runtime, actions } = controllerFixture();
+  await runtime.initialize();
+  await runtime.dispatch(connect());
+  const changed = connect();
+  changed.command = 'configure';
+  changed.settings.customRouting = { direct: ['example.org'] };
+  assert.equal((await runtime.dispatch(changed)).result.status, 'connected');
+  assert.equal(actions.filter(action => action === first).length, 2);
+  changed.settings.killSwitch = 'always';
+  assert.equal((await runtime.dispatch(changed)).result.guardActive, true);
+  const disconnected = await runtime.dispatch(request('disconnect'));
+  assert.equal(disconnected.result.status, 'disconnected');
+  assert.equal(disconnected.result.guardActive, true);
+  assert.equal((await runtime.dispatch({ ...changed, command: 'connect' })).result.status, 'connected');
+  changed.settings.killSwitch = 'off';
+  assert.equal((await runtime.dispatch(changed)).result.guardActive, false);
+});
+
+test('service restores permanent protection without starting a VPN session', async () => {
+  const saved = connect();
+  saved.settings.killSwitch = 'always';
+  const { runtime, actions } = controllerFixture({ stored: { ...saved, command: 'configure', servers: [], serverId: '' } });
+  await runtime.initialize();
+  const status = (await runtime.dispatch(request('status'))).result;
+  assert.equal(status.status, 'disconnected');
+  assert.equal(status.guardActive, true);
+  assert.deepEqual(actions, ['guard', 'monitor', 'apply:always']);
+});
+
+test('background subscription refresh updates the reserve pool without changing the running tunnel', async () => {
+  const { runtime, actions } = controllerFixture();
+  await runtime.initialize();
+  await runtime.dispatch(connect());
+  const updated = { ...connect(), command: 'configure', background: true };
+  updated.servers[1].host = 'new-reserve.example';
+  assert.equal((await runtime.dispatch(updated)).result.status, 'connected');
+  const expected = ['guard', 'monitor', 'save', first, 'save', 'save'];
+  assert.deepEqual(actions, expected);
+
+  updated.servers[0].host = 'new-current.example';
+  assert.equal((await runtime.dispatch(updated)).error, 'stale-session');
+  assert.deepEqual(actions, expected);
+});
+
+test('service journal returns the filtered activity snapshot without raw connection messages', async () => {
+  const { runtime } = controllerFixture();
+  await runtime.initialize();
+  await runtime.dispatch(connect());
+  const activity = (await runtime.dispatch(request('journal', { filter: 'timeout' }))).result;
+  assert.equal(activity.filter, 'timeout');
+  assert.equal(activity.events.length, 1);
+  assert.equal(activity.buckets.reduce((total, bucket) => total + bucket.vpnEvents, 0), 1);
+  assert.doesNotMatch(JSON.stringify(activity), /Connected to private server/);
+});
+
+test('service refuses to take over existing WFP protection', async () => {
+  const { runtime, actions } = controllerFixture({ foreign: true });
+  await runtime.initialize();
+  assert.equal((await runtime.dispatch(request('status'))).result.failure, 'GUARD_FOREIGN');
+  assert.equal((await runtime.dispatch(request('disconnect'))).error, 'operation-failed');
+  await runtime.shutdown();
+  assert.deepEqual(actions, ['guard']);
+});
+
+test('service resumes the recorded server with its WFP filters after restart', async () => {
+  const { runtime, actions } = controllerFixture({ occupied: true, stored: { ...connect(), serverId: second } });
+  await runtime.initialize();
+  const recovering = await runtime.dispatch(request('status'));
+  assert.equal(recovering.result.status, 'reconnecting');
+  assert.equal(recovering.result.guardActive, true);
+  await new Promise(resolve => setImmediate(resolve));
+  const restored = await runtime.dispatch(request('status'));
+  assert.equal(restored.result.status, 'connected');
+  assert.equal(restored.result.serverId, second);
+  assert.deepEqual(actions, ['guard', 'monitor', second, 'save']);
+});
+
+test('owned filters survive an unreadable checkpoint and can be removed explicitly', async () => {
+  const { runtime, actions } = controllerFixture({ occupied: true, stored: request('status') });
+  await runtime.initialize();
+  const failed = await runtime.dispatch(request('status'));
+  assert.equal(failed.result.failure, 'SESSION_UNREADABLE');
+  assert.equal(failed.result.guardActive, true);
+  const disconnected = await runtime.dispatch(request('disconnect'));
+  assert.equal(disconnected.result.guardActive, false);
+  assert.deepEqual(actions, ['guard', 'monitor', 'clear', 'disconnect']);
+});
