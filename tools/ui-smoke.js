@@ -331,13 +331,20 @@ app.whenReady().then(async () => {
       await new Promise(resolve => setTimeout(resolve, 70));
       if (!table.hidden || document.getElementById('journalActivityTotal').textContent !== '0'
         || document.getElementById('journalOutageDuration').textContent !== '30 с') return false;
+      const period = document.getElementById('journalPeriod');
+      period.value = '1440';
+      period.dispatchEvent(new Event('change'));
+      await new Promise(resolve => setTimeout(resolve, 70));
+      if (chart.children.length !== 24 || !table.hidden || page.scrollWidth > page.clientWidth + 1) return false;
       document.getElementById('exportJournalActivityButton').click();
       await new Promise(resolve => setTimeout(resolve, 20));
       if (document.getElementById('journalActivityExportStatus').textContent !== 'Сводка сохранена.') return false;
       filter.value = 'all';
       filter.dispatchEvent(new Event('change'));
+      period.value = '15';
+      period.dispatchEvent(new Event('change'));
       await new Promise(resolve => setTimeout(resolve, 70));
-      return !table.hidden;
+      return !table.hidden && chart.children.length === 15;
     })()`);
     if (!journalUi) throw new Error('Journal activity UI failed at ' + width + ' × ' + height);
   }

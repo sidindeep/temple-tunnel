@@ -3,7 +3,8 @@ let editingSubscriptionId = '';
 let subscriptionRequestInFlight = false;
 let subscriptionRefreshInFlight = false;
 let pingRequestInFlight = false;
-let powerStopInFlight = false;
+let pendingPower;
+let powerQueue = Promise.resolve();
 let lastLogText = '';
 let journalActivityPending = false;
 let activeConnectionsPending = false;
@@ -159,6 +160,7 @@ function showPage(name) {
   Object.entries(elements.pages).forEach(([key, page]) => page.classList.toggle('active', key === name));
   if (name === 'logs') {
     if (currentState) renderLogs(currentState.logs, true);
+    void refreshRecentLogs();
     void refreshJournalActivity();
     void refreshActiveConnections();
   }
@@ -504,6 +506,20 @@ function renderLogs(logs, force = false) {
   elements.logOutput.scrollTop = elements.logOutput.scrollHeight;
 }
 
+let recentLogsPending = false;
+async function refreshRecentLogs() {
+  if (!currentState?.serviceMode || recentLogsPending || !elements.pages.logs.classList.contains('active')) return;
+  recentLogsPending = true;
+  try {
+    const logs = await window.temple.getRecentLogs();
+    if (elements.pages.logs.classList.contains('active')) renderLogs(logs);
+  } catch {
+    if (elements.pages.logs.classList.contains('active')) {
+      renderLogs([...currentState.logs, 'Не удалось обновить журнал подключения.']);
+    }
+  } finally { recentLogsPending = false; }
+}
+
 const journalMinuteTime = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' });
 const journalEventTime = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const journalDatedTime = new Intl.DateTimeFormat('ru-RU', {
@@ -611,11 +627,14 @@ async function refreshActiveConnections() {
   } finally { activeConnectionsPending = false; }
 }
 
-function renderJournalActivity(activity) {
+function renderJournalActivity(activity, requestedMinutes) {
   const byId = id => document.getElementById(id);
   const start = journalMinuteTime.format(activity.start);
   const end = journalMinuteTime.format(activity.end);
-  byId('journalActivityRange').textContent = `${start}–${end}`;
+  const crossesMidnight = new Date(activity.start).toDateString() !== new Date(activity.end).toDateString();
+  const detailTime = crossesMidnight ? journalDatedTime : journalEventTime;
+  const rangeTime = crossesMidnight ? journalDatedTime : journalMinuteTime;
+  byId('journalActivityRange').textContent = `${rangeTime.format(activity.start)}–${rangeTime.format(activity.end)}`;
   byId('journalActivityTotal').textContent = journalNumber.format(activity.total);
   byId('journalVpnTotal').textContent = journalNumber.format(activity.events.length);
   const filter = byId('journalFailureFilter');
@@ -629,10 +648,17 @@ function renderJournalActivity(activity) {
   }
 
   const peak = Math.max(1, ...activity.buckets.map(bucket => bucket.failures));
-  byId('journalTimeline').replaceChildren(...activity.buckets.map(bucket => {
-    const time = journalEventTime.format(bucket.from);
-    const label = `${time} · Соединения со сбоями: ${bucket.failures}. События VPN: ${bucket.vpnEvents}.`;
+  const timeline = byId('journalTimeline');
+  timeline.style.setProperty('--journal-buckets', activity.buckets.length);
+  timeline.replaceChildren(...activity.buckets.map((bucket, index) => {
+    const bucketEnd = activity.buckets[index + 1]?.from ?? activity.end;
+    const hasOutage = activity.outages.some(outage =>
+      Math.max(bucket.from, outage.visibleFrom) < Math.min(bucketEnd, outage.visibleTo));
+    const time = `${detailTime.format(bucket.from)}–${detailTime.format(bucketEnd)}`;
+    const label = `${time} · Соединения со сбоями: ${bucket.failures}. События VPN: ${bucket.vpnEvents}.`
+      + (hasOutage ? ' В этом интервале VPN был недоступен.' : '');
     const minute = textNode('li', 'journal-minute', '');
+    if (hasOutage) minute.dataset.outage = '';
     minute.title = label;
     minute.setAttribute('aria-label', label);
     const bar = textNode('span', 'journal-minute-bar', '');
@@ -644,20 +670,23 @@ function renderJournalActivity(activity) {
     minute.append(bar, marker);
     return minute;
   }));
-  byId('journalAxis').replaceChildren(...[start, journalMinuteTime.format(activity.buckets[5].from),
-    journalMinuteTime.format(activity.buckets[10].from), end].map(label => textNode('span', '', label)));
+  const third = (activity.end - activity.start) / 3;
+  byId('journalAxis').replaceChildren(...[start, journalMinuteTime.format(activity.start + third),
+    journalMinuteTime.format(activity.start + 2 * third), end].map(label => textNode('span', '', label)));
   byId('journalOutageDuration').textContent = activity.outageInWindow;
   const position = time => 100 * (time - activity.start) / (activity.end - activity.start);
-  byId('journalOutageTrack').replaceChildren(...activity.outages.map(outage => {
+  const segments = activity.outages.map(outage => {
     const segment = textNode('span', 'journal-outage-segment', '');
-    segment.style.left = `${position(outage.visibleFrom)}%`;
+    segment.style.setProperty('--journal-outage-start', `${position(outage.visibleFrom)}%`);
     segment.style.right = `${100 - position(outage.visibleTo)}%`;
     segment.title = `${outage.duration} · ${outage.label}`;
     return segment;
-  }));
+  });
+  byId('journalOutageTrack').replaceChildren(...segments);
+  byId('journalOutageOverlay').replaceChildren(...segments.map(segment => segment.cloneNode()));
   byId('journalOutageList').replaceChildren(...activity.outages.slice().reverse().map(outage => {
-    const begin = (outage.start < activity.start ? journalDatedTime : journalEventTime).format(outage.start);
-    const interval = outage.end === null ? `С ${begin}` : `${begin}–${journalEventTime.format(outage.end)}`;
+    const begin = (outage.start < activity.start ? journalDatedTime : detailTime).format(outage.start);
+    const interval = outage.end === null ? `С ${begin}` : `${begin}–${detailTime.format(outage.end)}`;
     const item = document.createElement('li');
     item.className = 'journal-outage-details';
     item.append(textNode('span', '', interval), textNode('span', '', `${outage.duration} · ${outage.label}`));
@@ -666,7 +695,7 @@ function renderJournalActivity(activity) {
   byId('journalOutages').hidden = !activity.outages.length;
   byId('journalEventList').replaceChildren(...activity.events.slice().reverse().map(event => {
     const item = document.createElement('li');
-    const time = textNode('time', '', journalEventTime.format(event.at));
+    const time = textNode('time', '', detailTime.format(event.at));
     time.dateTime = new Date(event.at).toISOString();
     item.append(time, textNode('span', '', event.label));
     return item;
@@ -677,7 +706,7 @@ function renderJournalActivity(activity) {
   byId('journalBlockCount').textContent = journalNumber.format(blocks.length);
   byId('journalBlockList').replaceChildren(...blocks.slice().reverse().map(block => {
     const item = document.createElement('li');
-    const time = textNode('time', '', journalEventTime.format(block.at));
+    const time = textNode('time', '', detailTime.format(block.at));
     time.dateTime = new Date(block.at).toISOString();
     const protocol = block.protocol ? ` · ${block.protocol.toUpperCase()}` : '';
     const number = block.ruleNumber ? ` №${block.ruleNumber}` : '';
@@ -699,26 +728,34 @@ function renderJournalActivity(activity) {
     : 'Сбоев выбранного типа за этот период нет.';
   byId('journalActivityEmpty').hidden = Boolean(activity.rows.length);
   const status = byId('journalActivityStatus');
-  status.textContent = activity.partial ? 'Часть событий не поместилась в сводку.' : '';
-  status.hidden = !activity.partial;
+  const notices = [];
+  if ((activity.minutes ?? 15) !== requestedMinutes) notices.push('Текущая версия службы показывает только 15 минут.');
+  if (activity.observedSince > activity.start) notices.push(`Наблюдение с ${detailTime.format(activity.observedSince)}.`);
+  if (activity.partial) notices.push('Часть записей за этот период недоступна из-за лимита хранения.');
+  const message = notices.join(' ');
+  if (status.textContent !== message) status.textContent = message;
+  status.hidden = !message;
   byId('journalActivityData').hidden = false;
 }
 
 async function refreshJournalActivity() {
   if (journalActivityPending || !elements.pages.logs.classList.contains('active')) return;
   const selector = document.getElementById('journalFailureFilter');
+  const period = document.getElementById('journalPeriod');
   const filter = selector.value;
+  const minutes = Number(period.value);
+  const selectionChanged = () => filter !== selector.value || minutes !== Number(period.value);
   journalActivityPending = true;
   try {
-    const activity = await window.temple.getJournalActivity(filter);
-    if (filter === selector.value && elements.pages.logs.classList.contains('active')) renderJournalActivity(activity);
+    const activity = await window.temple.getJournalActivity(filter, minutes);
+    if (!selectionChanged() && elements.pages.logs.classList.contains('active')) renderJournalActivity(activity, minutes);
   } catch {
     const status = document.getElementById('journalActivityStatus');
     status.textContent = 'Не удалось обновить сводку. Повторим автоматически.';
     status.hidden = false;
   } finally {
     journalActivityPending = false;
-    if (filter !== selector.value) void refreshJournalActivity();
+    if (selectionChanged()) void refreshJournalActivity();
   }
 }
 
@@ -771,6 +808,7 @@ async function updateSessionTelemetry() {
 }
 
 function renderStatus(state) {
+  if (pendingPower) state = { ...state, status: pendingPower.enabled ? 'connecting' : 'disconnecting', canReleaseServiceGuard: false };
   const labels = {
     disconnected: 'Не подключено',
     connecting: 'Подключение…',
@@ -779,29 +817,34 @@ function renderStatus(state) {
     disconnecting: 'Отключение…',
     error: 'Ошибка'
   };
-  const connectionActive = ['connecting', 'connected', 'reconnecting'].includes(state.status);
+  const connectionActive = state.canReleaseServiceGuard || ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(state.status);
   const selectedServer = state.servers.find((server) => server.id === state.selectedServerId && server.supported);
   const missingSelectedApps = state.mode === 'selected' && state.applications.length === 0;
   const cannotConnect = !connectionActive && (!selectedServer || missingSelectedApps);
   const powerLabels = {
     connecting: 'Отменить подключение',
     connected: 'Отключить VPN',
-    reconnecting: 'Остановить переподключение'
+    reconnecting: 'Остановить переподключение',
+    disconnecting: 'Подключить VPN'
   };
-  const powerLabel = powerLabels[state.status]
+  const powerLabel = (state.canReleaseServiceGuard ? 'Отключить VPN' : powerLabels[state.status])
     || (missingSelectedApps ? 'Сначала выберите приложение' : !selectedServer ? 'Сначала выберите сервер' : 'Подключить VPN');
   elements.statusBadge.className = `status-badge ${state.status === 'connected' ? 'online' : state.status}`;
   elements.statusBadge.querySelector('span').textContent = labels[state.status] || state.status;
   for (const button of [elements.powerButton]) {
     button.classList.toggle('on', state.status === 'connected');
-    button.classList.toggle('busy', ['connecting','reconnecting','disconnecting'].includes(state.status));
-    button.disabled = powerStopInFlight || cannotConnect;
+    button.classList.toggle('busy', ['connecting', 'reconnecting'].includes(state.status));
+    button.disabled = cannotConnect;
     button.title = powerLabel;
     button.setAttribute('aria-label', powerLabel);
     button.setAttribute('aria-pressed', String(state.status === 'connected'));
   }
   document.getElementById('homeConnectionStatus').textContent = labels[state.status] || state.status;
-  document.getElementById('homeConnectionHint').textContent = powerLabel;
+  const hint = document.getElementById('homeConnectionHint');
+  hint.hidden = !cannotConnect;
+  hint.textContent = cannotConnect ? powerLabel : '';
+  document.getElementById('homeManageButton').hidden = !(cannotConnect && missingSelectedApps);
+  document.getElementById('homeSubscriptionsButton').hidden = Boolean(state.subscriptionConfigured);
   const nextSessionView = state.status === 'connected' ? state.selectedServerId : '';
   sessionPanel.hidden = !nextSessionView;
   if (sessionViewKey !== nextSessionView) {
@@ -913,8 +956,9 @@ function render(state) {
     : 'Добавьте VLESS-подписку';
   const activeSubscription = (state.subscriptions || []).find((item) => item.id === state.activeSubscriptionId);
   document.getElementById('homeSubscriptionName').textContent = activeSubscription?.name || 'Подписка не выбрана';
-  document.getElementById('homeServerFlag').textContent = elements.serverFlag.textContent;
-  document.getElementById('homeServerName').textContent = elements.selectedServerName.textContent;
+  const homeServerName = document.getElementById('homeServerName');
+  homeServerName.textContent = elements.selectedServerName.textContent;
+  homeServerName.title = selected?.name || '';
   document.getElementById('homeServerDetails').textContent = elements.selectedServerDetails.textContent;
   elements.subscriptionStatus.textContent = state.subscriptionConfigured
     ? `Активна «${activeSubscription?.name || 'Подписка'}». Загружено серверов: ${state.servers.length}.`
@@ -923,8 +967,8 @@ function render(state) {
   renderRetryCountdown();
   elements.cancelReconnectButton.hidden = !state.recovering;
   elements.restoreBackupButton.hidden = !(state.storageReadOnly && state.storageBackupAvailable);
-  elements.errorBanner.hidden = !state.error;
-  elements.errorBanner.textContent = state.error || '';
+  elements.errorBanner.hidden = Boolean(pendingPower) || !state.error;
+  elements.errorBanner.textContent = pendingPower ? '' : (state.error || '');
   const pingRefreshing = pingRequestInFlight || state.servers.some((server) => server.latencyStatus === 'measuring');
   elements.refreshButton.disabled = !state.servers.length
     || pingRefreshing || speedBusy || googleRegionBusy
@@ -933,7 +977,7 @@ function render(state) {
   document.getElementById('speedPingButton').textContent = pingRefreshing ? 'Проверяем пинг…' : 'Тест пинга';
   document.getElementById('speedPingButton').disabled = elements.refreshButton.disabled || speedBusy;
   updateSpeedControls();
-  if (elements.pages.logs.classList.contains('active')) renderLogs(state.logs);
+  if (!state.serviceMode && elements.pages.logs.classList.contains('active')) renderLogs(state.logs);
   updateSubscriptionControls();
 }
 
@@ -1015,30 +1059,35 @@ elements.refreshSubscriptionButton.addEventListener('click', async () => {
     updateSubscriptionControls();
   }
 });
-elements.powerButton.addEventListener('click', async () => {
-  const shouldStop = ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(currentState.status);
-  if (!shouldStop) {
-    await run(() => window.temple.toggleTunnel());
-    return;
-  }
-  if (powerStopInFlight) return;
-  powerStopInFlight = true;
-  render({ ...currentState, status: 'disconnected', error: '', warning: '', recovering: false });
-  try {
-    const result = await window.temple.toggleTunnel();
-    if (result) render(result);
-  } catch (error) {
-    elements.errorBanner.hidden = false;
-    elements.errorBanner.textContent = error.message || String(error);
-  } finally {
-    powerStopInFlight = false;
-    render(currentState);
-  }
+elements.powerButton.addEventListener('click', () => {
+  if (!currentState) return;
+  const active = pendingPower?.enabled ?? (currentState.canReleaseServiceGuard
+    || ['connecting', 'connected', 'reconnecting'].includes(currentState.status));
+  const request = { enabled: !active };
+  pendingPower = request;
+  renderStatus(currentState);
+  elements.errorBanner.hidden = true;
+  powerQueue = powerQueue.then(async () => {
+    try {
+      const result = await window.temple.setTunnelEnabled(request.enabled);
+      if (pendingPower !== request) return;
+      pendingPower = undefined;
+      render(result);
+    } catch (error) {
+      if (pendingPower !== request) return;
+      pendingPower = undefined;
+      renderStatus(currentState);
+      elements.errorBanner.hidden = false;
+      elements.errorBanner.textContent = error.message || String(error);
+    }
+  });
+  return powerQueue;
 });
 document.getElementById('cancelReconnectButton').addEventListener('click', () => run(() => window.temple.cancelRecovery()));
 elements.restoreBackupButton.addEventListener('click', () => run(() => window.temple.restoreSettingsBackup()));
 document.getElementById('openLogsButton').addEventListener('click', () => window.temple.openLogs());
 document.getElementById('journalFailureFilter').addEventListener('change', () => void refreshJournalActivity());
+document.getElementById('journalPeriod').addEventListener('change', () => void refreshJournalActivity());
 document.getElementById('routePreviewForm').addEventListener('submit', event => void submitRoutePreview(event));
 document.getElementById('routePreviewForm').addEventListener('input', () => showRoutePreview(''));
 document.getElementById('routePreviewApplication').addEventListener('focus', refreshRoutePreviewApplications);
@@ -1051,7 +1100,8 @@ document.getElementById('exportJournalActivityButton').addEventListener('click',
   button.disabled = true;
   try {
     const filter = document.getElementById('journalFailureFilter').value;
-    if (!await window.temple.exportJournalActivity(filter)) return;
+    const minutes = Number(document.getElementById('journalPeriod').value);
+    if (!await window.temple.exportJournalActivity(filter, minutes)) return;
     status.textContent = 'Сводка сохранена.';
     status.hidden = false;
   } catch {
@@ -1061,9 +1111,11 @@ document.getElementById('exportJournalActivityButton').addEventListener('click',
     button.disabled = false;
   }
 });
-document.getElementById('exportLogsButton').addEventListener('click', async () => {
+document.getElementById('exportLogsButton').addEventListener('click', async ({ currentTarget: button }) => {
+  button.disabled = true;
   try { await window.temple.exportLogs(); }
   catch { elements.errorBanner.hidden = false; elements.errorBanner.textContent = 'Не удалось экспортировать журнал.'; }
+  finally { button.disabled = false; }
 });
 document.getElementById('revealButton').addEventListener('click', () => {
   const input = document.getElementById('subscriptionUrl');
@@ -1129,6 +1181,7 @@ function renderRetryCountdown() {
 setInterval(renderRetryCountdown, 250);
 setInterval(refreshJournalActivity, 5000);
 setInterval(refreshActiveConnections, 2000);
+setInterval(refreshRecentLogs, 2000);
 let speedBusy = false;
 let speedHasResult = false;
 function setSpeedStatus(text) {

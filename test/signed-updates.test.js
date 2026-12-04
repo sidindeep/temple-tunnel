@@ -4,7 +4,8 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
-const {verifyEnvelope,createUpdates,hash} = require('../src/signed-updates');
+const vm = require('node:vm');
+const {verifyEnvelope,createUpdates,hash,PREVIEW_PRODUCT} = require('../src/signed-updates');
 const keys=crypto.generateKeyPairSync('ed25519');
 function sign(manifest) { const payload=Buffer.from(JSON.stringify(manifest));return Buffer.from(JSON.stringify({payload:payload.toString('base64'),signature:crypto.sign(null,payload,keys.privateKey).toString('base64')})); }
 const base={schema:1,product:'temple-tunnel',kind:'app',version:'0.15.0',minApp:'0.14.0',files:[{name:'setup.exe',size:3,sha256:'a'.repeat(64)}]};
@@ -100,4 +101,81 @@ test('online staging rejects a substituted installer and removes partial downloa
   await assert.rejects(updates.stageOnline(offer, channel, async () => new Response('two')), /Контрольная сумма/);
   await assert.rejects(updates.stageOnline(offer, channel, async () => new Response('toolong')), /превышает подписанный размер/);
   assert.deepEqual(await fs.readdir(directory), []);
+});
+
+test('Preview uses its own manifest and version tag and rejects signed packages for the other product', async t => {
+  const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'temple-preview-updates-'));
+  t.after(() => fs.rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 100 }));
+  const previewChannel = require('../src/release-channel.json');
+  const preview = createUpdates(directory, keys.publicKey, '0.14.16', { preview: true });
+  const manifest = { ...online, product: PREVIEW_PRODUCT };
+  await assert.rejects(preview.checkOnline(previewChannel, async () => new Response(sign(online))), /несовместим/);
+  assert.throws(() => verifyEnvelope(sign(manifest), keys.publicKey, '0.14.16'), /несовместим/);
+  await assert.rejects(preview.checkOnline(previewChannel, async () => new Response(sign({
+    ...manifest, kind: 'cores', maxApp: '0.15.0'
+  }))), /несовместим/);
+  const requests = [];
+  const fetchPreview = async url => {
+    requests.push(url.href);
+    return new Response(url.href === previewChannel.preview.manifestUrl ? sign(manifest) : 'one');
+  };
+  const baselineSource = path.join(directory, 'baseline');
+  await fs.mkdir(baselineSource);
+  await fs.writeFile(path.join(baselineSource, 'setup.exe'), 'one');
+  await fs.writeFile(path.join(baselineSource, 'update.json'), sign({ ...manifest, version: '0.14.16' }));
+  const baseline = await preview.stage(path.join(baselineSource, 'update.json'));
+  await preview.activate(baseline);
+  const offer = await preview.checkOnline(previewChannel, fetchPreview);
+  const staged = await preview.stageOnline(offer, previewChannel, fetchPreview);
+  assert.deepEqual(requests, [previewChannel.preview.manifestUrl,
+    `${previewChannel.repositoryUrl}/releases/download/service-preview-v0.15.0/setup.exe`]);
+  assert.equal(await fs.readFile(path.join(staged.directory, 'setup.exe'), 'utf8'), 'one');
+  await preview.recordPreviewInstall(staged);
+  await preview.reconcilePreviewInstall();
+  assert.equal((await preview.current('app')).id, baseline.id);
+  const reopened = createUpdates(directory, keys.publicKey, '0.15.0', { preview: true });
+  await reopened.reconcilePreviewInstall();
+  assert.equal((await reopened.current('app')).id, staged.id);
+  assert.equal((await reopened.previous('app')).id, baseline.id);
+});
+
+test('Preview application launch delegates to Windows only after readiness and records or clears the pending release', async () => {
+  const source = await fs.readFile(path.join(__dirname, '../src/main.js'), 'utf8');
+  const begin = source.indexOf('async function launchSignedInstaller(');
+  const end = source.indexOf('\nlet fileLog;', begin);
+  const events = [];
+  let blocked = true;
+  let rejected = false;
+  const generation = { id: 'preview', directory: 'verified', manifest: { version: '0.15.0', expiresAt: online.expiresAt } };
+  const context = {
+    installedService: { productName: 'Temple Tunnel Service Preview' }, path,
+    require: () => ({ version: '0.14.16' }),
+    validateReleaseExpiry: require('../src/signed-updates').validateReleaseExpiry,
+    signedUpdates: {
+      async readGeneration() { events.push('verify'); return generation; },
+      async recordPreviewInstall() { events.push('record'); },
+      async clearPreviewInstall() { events.push('clear'); }
+    },
+    serviceSession: { async withIdleServiceForUpdate(action) {
+      events.push('readiness');
+      if (blocked) throw new Error('active');
+      return action();
+    } },
+    shell: { async openPath(file) {
+      assert.equal(file, path.join('verified', 'setup.exe'));
+      events.push('windows');
+      return rejected ? 'canceled by Windows' : '';
+    } },
+    app: { quit() { events.push('quit'); } }
+  };
+  const launch = vm.runInNewContext(source.slice(begin, end) + '\nlaunchSignedInstaller', context);
+  await assert.rejects(launch(generation, '0.15.0'), /active/);
+  assert.deepEqual(events.splice(0), ['verify', 'readiness']);
+  blocked = false;
+  rejected = true;
+  await assert.rejects(launch(generation, '0.15.0'), /не открыла/);
+  assert.deepEqual(events.splice(0), ['verify', 'readiness', 'verify', 'record', 'windows', 'clear']);
+  rejected = false;
+  await launch(generation, '0.15.0');
+  assert.deepEqual(events, ['verify', 'readiness', 'verify', 'record', 'windows', 'quit']);
 });

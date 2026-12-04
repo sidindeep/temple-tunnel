@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const vm = require('node:vm');
+const { loadTunnelController } = require('./support/load-tunnel-controller.cjs');
 const fs = require('node:fs');
 const { createRequire } = require('node:module');
 const path = require('node:path');
@@ -13,10 +14,11 @@ function harness(results, cancel = false) {
   const realRequire = createRequire(sourcePath);
   const context = vm.createContext({
     require(name) {
+      if (name === './tunnel-controller') return loadTunnelController(context);
       if (name === 'electron') return { app: {disableHardwareAcceleration() {}, requestSingleInstanceLock: () => true, on() {}, whenReady: () => ({then() {}})} };
       if (name === './latency') return {...realRequire(name), checkTunnelReadiness: async () => {
         calls++;
-        if (cancel && calls === 2) vm.runInContext('tunnelOperationId++; state.status="disconnected";', context);
+        if (cancel && calls === 2) context.runTunnelTest('tunnelOperationId++; state.status="disconnected";');
         return {status: results[Math.min(calls-1, results.length-1)]};
       }};
       return realRequire(name);
@@ -25,7 +27,8 @@ function harness(results, cancel = false) {
     setTimeout(fn, ms) { now += ms; queueMicrotask(fn); return {unref(){}}; },
     clearTimeout() {}, console, process, Buffer, messages, __dirname: path.dirname(sourcePath)
   });
-  vm.runInContext(fs.readFileSync(sourcePath,'utf8') + `
+  vm.runInContext(fs.readFileSync(sourcePath,'utf8'), context);
+  context.runTunnelTest(`
     let failures = 0;
     scheduleFailover = () => { failures++; };
     pushState = () => {};

@@ -41,8 +41,7 @@
   Pop $R0
 !macroend
 
-!macro customUnInstall
-  ${ifNot} ${isUpdated}
+!macro TempleClearOrdinaryProtection
     IfFileExists "$INSTDIR\resources\bin\network-guard.exe" 0 temple_guard_done
     nsExec::ExecToStack '"$INSTDIR\resources\bin\network-guard.exe" clear'
     Pop $0
@@ -52,5 +51,14 @@
       Abort
     ${EndIf}
     temple_guard_done:
-  ${endif}
 !macroend
+
+!ifndef TEMPLE_SERVICE_PREVIEW
+!ifndef TEMPLE_INTEGRATED_SERVICE
+!macro customUnInstall
+  ${IfNot} ${isUpdated}
+    !insertmacro TempleClearOrdinaryProtection
+  ${EndIf}
+!macroend
+!endif
+!endif

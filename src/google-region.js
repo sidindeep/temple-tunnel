@@ -43,8 +43,8 @@ function readSearchPage() {
   };
 }
 
-async function checkGoogleRegion(port, signal, { interactiveConsent = false, onConsent = () => {} } = {}) {
-  const { BrowserWindow, session } = require('electron');
+async function checkGoogleRegion(port, signal, { interactiveConsent = false, onConsent = () => {}, proxyCredentials } = {}) {
+  const { app, BrowserWindow, session } = require('electron');
   const isolated = session.fromPartition('temple-google-region', { cache: false });
   isolated.setPermissionCheckHandler(() => false);
   isolated.setPermissionRequestHandler((_sender, _permission, respond) => respond(false));
@@ -53,6 +53,7 @@ async function checkGoogleRegion(port, signal, { interactiveConsent = false, onC
   let window;
   let deadline;
   let onAbort;
+  let authenticateProxy;
   let result;
   let consentVisible = false;
   let searchLoaded = false;
@@ -69,6 +70,15 @@ async function checkGoogleRegion(port, signal, { interactiveConsent = false, onC
     });
     if (interactiveConsent) window.removeMenu();
     const contents = window.webContents;
+    if (proxyCredentials) {
+      authenticateProxy = (event, requester, details, auth, reply) => {
+        if (requester !== contents || !auth.isProxy || auth.host !== '127.0.0.1' || auth.port !== port) return;
+        event.preventDefault();
+        if (details.firstAuthAttempt === false) reply();
+        else reply(proxyCredentials.username, proxyCredentials.password);
+      };
+      app.on('login', authenticateProxy);
+    }
     contents.setWindowOpenHandler(() => ({ action: 'deny' }));
     const showConsent = () => {
       if (consentVisible) return;
@@ -129,6 +139,7 @@ async function checkGoogleRegion(port, signal, { interactiveConsent = false, onC
     if (signal.aborted) return { status: 'cancelled' };
     return result ?? { status: 'page-error' };
   } finally {
+    if (authenticateProxy) app.removeListener('login', authenticateProxy);
     deadline?.removeEventListener('abort', onAbort);
     if (window && !window.isDestroyed()) window.destroy();
     isolated.removeListener('will-download', blockDownload);

@@ -1,14 +1,12 @@
 const { execFile } = require('node:child_process');
 const { Resolver } = require('node:dns/promises');
 const { isIP } = require('node:net');
-const path = require('node:path');
 const { promisify } = require('node:util');
 const { previewRoute } = require('./route-preview');
 const { readExit, exitProbeExecutable } = require('./session-telemetry');
+const { powershell } = require('./windows-system-tools');
 
 const execute = promisify(execFile);
-const system32 = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32');
-const powershell = path.join(system32, 'WindowsPowerShell', 'v1.0', 'powershell.exe');
 const resolverName = 'whoami.ds.akahelp.net.';
 const targets = { IPv4: '1.1.1.1', IPv6: '2606:4700:4700::1111' };
 const commandOptions = { windowsHide: true, timeout: 6500, maxBuffer: 8192 };

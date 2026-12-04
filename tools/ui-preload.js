@@ -36,7 +36,7 @@ let mockState = {
   mode: 'selected',
   status: 'disconnected',
   error: '',
-  warning: 'Сервер недоступен. Через 2 секунды переключимся на резервный.',
+  warning: 'Сервер недоступен. Пробуем резервный сервер.',
   recovering: true,
   logs: []
 };
@@ -53,16 +53,17 @@ contextBridge.exposeInMainWorld('temple', {
   previewRoute: async request => request.address
     ? { status: 'ready', route: 'direct', rule: 'site', ruleNumber: 8, missing: [] }
     : { status: 'conditional', route: 'direct', rule: 'site', ruleNumber: 8, missing: ['address'] },
-  getJournalActivity: async (filter = 'all') => {
-    const end = Date.now(), start = end - 900_000;
+  getJournalActivity: async (filter = 'all', minutes = 15) => {
+    const end = Date.now(), start = end - minutes * 60_000;
     const showFailures = filter === 'all' || filter === 'reset';
-    const buckets = Array.from({ length: 15 }, (_, index) => ({
-      from: start + index * 60_000,
+    const bucketCount = minutes === 1440 ? 24 : 15;
+    const buckets = Array.from({ length: bucketCount }, (_, index) => ({
+      from: start + index * (end - start) / bucketCount,
       failures: showFailures && index === 11 ? 3 : 0,
       vpnEvents: index === 11 ? 1 : 0
     }));
     return {
-      start, end, total: showFailures ? 3 : 0, buckets, partial: false, filter,
+      start, end, minutes, total: showFailures ? 3 : 0, buckets, partial: false, filter,
       types: [
         { id: 'all', label: 'Все типы', count: 3 }, { id: 'reset', label: 'Сбросы', count: 3 },
         { id: 'refused', label: 'Отказы', count: 0 }, { id: 'timeout', label: 'Тайм-ауты', count: 0 }
@@ -81,7 +82,7 @@ contextBridge.exposeInMainWorld('temple', {
       blocks: [{ at: buckets[12].from, application: 'Browser.exe', protocol: 'tcp', label: 'Правило маршрутизации' }]
     };
   },
-  exportJournalActivity: async (filter) => filter === 'refused',
+  exportJournalActivity: async (filter, minutes) => filter === 'refused' && minutes === 1440,
   setSubscription: async (subscription) => {
     const id = `subscription-${mockState.subscriptions.length + 1}`;
     mockState.subscriptions = mockState.subscriptions

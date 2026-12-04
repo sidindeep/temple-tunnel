@@ -1,6 +1,6 @@
 {
   "name": "temple-tunnel",
-  "version": "0.14.16",
+  "version": "0.14.27",
   "description": "Windows VLESS client with simple per-app tunneling",
   "main": "src/main.js",
   "author": "Local build",
@@ -9,7 +9,7 @@
     "start": "electron .",
     "test": "node --test",
     "pack": "electron-builder --dir",
-    "dist": "electron-builder --win nsis",
+    "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-service-preview.ps1 -Integrated",
     "build:guard": ".\\tools\\build-network-guard.cmd",
     "build:core-host": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-core-host.ps1"
   },

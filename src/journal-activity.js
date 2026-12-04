@@ -1,5 +1,7 @@
 const MINUTE = 60_000;
-const MINUTES = 15;
+const DEFAULT_MINUTES = 15;
+const MAX_MINUTES = 24 * 60;
+const PERIODS = new Set([DEFAULT_MINUTES, 30, 60, 180, 360, MAX_MINUTES]);
 const MAX_CONNECTIONS = 16_384;
 const MAX_EVENTS = 512;
 const BLOCK_LABELS = new Map([
@@ -50,6 +52,7 @@ function durationText(milliseconds) {
 }
 
 function createJournalActivity(now = Date.now) {
+  const observedSince = now();
   const connections = new Map();
   const vpnEvents = [];
   const blocks = [];
@@ -89,20 +92,24 @@ function createJournalActivity(now = Date.now) {
     if (blocks.length > MAX_EVENTS) lastDroppedAt = Math.max(lastDroppedAt, blocks.shift().at);
   }
 
-  function snapshot(requestedFilter = 'all') {
+  function snapshot(requestedFilter = 'all', requestedMinutes = DEFAULT_MINUTES) {
     const filter = FAILURE_TYPES.has(requestedFilter) ? requestedFilter : 'all';
+    const minutes = PERIODS.has(requestedMinutes) ? requestedMinutes : DEFAULT_MINUTES;
     const types = Array.from(FAILURE_TYPES, ([id, label]) => ({ id, label, count: 0 }));
     const typesById = new Map(types.map(type => [type.id, type]));
-    const end = now(), start = end - MINUTES * MINUTE;
-    const buckets = Array.from({ length: MINUTES }, (_, index) => ({
-      from: start + index * MINUTE, failures: 0, vpnEvents: 0
+    const end = now(), start = end - minutes * MINUTE;
+    const retentionStart = end - MAX_MINUTES * MINUTE;
+    const bucketCount = minutes === MAX_MINUTES ? 24 : DEFAULT_MINUTES;
+    const bucketMs = (end - start) / bucketCount;
+    const buckets = Array.from({ length: bucketCount }, (_, index) => ({
+      from: start + index * bucketMs, failures: 0, vpnEvents: 0
     }));
-    const bucketFor = at => buckets[Math.min(MINUTES - 1, Math.floor((at - start) / MINUTE))];
+    const bucketFor = at => buckets[Math.min(bucketCount - 1, Math.floor((at - start) / bucketMs))];
     const applications = new Map();
     let total = 0;
     for (const [item, { at, type }] of connections) {
-      if (at < start) { connections.delete(item); continue; }
-      if (at > end) continue;
+      if (at < retentionStart) { connections.delete(item); continue; }
+      if (at < start || at > end) continue;
       typesById.get('all').count++;
       const failureType = typesById.get(type);
       if (failureType && type !== 'all') failureType.count++;
@@ -115,11 +122,11 @@ function createJournalActivity(now = Date.now) {
       applications.set(name, row);
       bucketFor(at).failures++;
     }
-    while (vpnEvents.length && vpnEvents[0].at < start) vpnEvents.shift();
-    while (blocks.length && blocks[0].at < start) blocks.shift();
+    while (vpnEvents.length && vpnEvents[0].at < retentionStart) vpnEvents.shift();
+    while (blocks.length && blocks[0].at < retentionStart) blocks.shift();
     const events = vpnEvents.filter(event => event.at >= start && event.at <= end);
     for (const event of events) bucketFor(event.at).vpnEvents++;
-    while (vpnOutages.length && vpnOutages[0].end < start) vpnOutages.shift();
+    while (vpnOutages.length && vpnOutages[0].end < retentionStart) vpnOutages.shift();
     const outages = vpnOutages.filter(outage => outage.end >= start && outage.start <= end);
     if (activeOutageStart !== undefined && activeOutageStart <= end) {
       outages.push({ start: activeOutageStart, end: null, outcome: 'ongoing' });
@@ -137,7 +144,7 @@ function createJournalActivity(now = Date.now) {
     });
     const rows = [...applications.values()].sort((a, b) => b.total - a.total || a.application.localeCompare(b.application));
     return {
-      start, end, total, buckets, rows, events, filter, types, outages: outageRows,
+      start, end, minutes, observedSince, total, buckets, rows, events, filter, types, outages: outageRows,
       blocks: blocks.filter(block => block.at >= start && block.at <= end),
       outageInWindow: durationText(outageInWindow), partial: lastDroppedAt >= start
     };
@@ -146,19 +153,20 @@ function createJournalActivity(now = Date.now) {
   return { recordFailure, recordVpn, recordBlock, finishOutage, snapshot };
 }
 
-function formatJournalActivity({ start, end, total, rows, events, filter, types, outages, outageInWindow, partial, blocks = [] }) {
+function formatJournalActivity({ start, end, observedSince, total, rows, events, filter, types, outages, outageInWindow, partial, blocks = [] }) {
   const timestamp = new Intl.DateTimeFormat('ru-RU', {
     year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', timeZoneName: 'shortOffset'
   });
   const lines = [
-    'Temple Tunnel · Сводка за последние 15 минут',
+    'Temple Tunnel · Сводка сбоев',
     `Период: ${timestamp.format(start)} — ${timestamp.format(end)}`,
     'Данные текущего запуска приложения.',
     `Выбранный тип сбоя: ${FAILURE_TYPES.get(filter)}`,
     `Уникальных соединений со сбоями: ${total}`
   ];
-  if (partial) lines.push('Часть событий не поместилась в сводку.');
+  if (observedSince > start) lines.push(`Наблюдение с ${timestamp.format(observedSince)}.`);
+  if (partial) lines.push('Часть записей за этот период недоступна из-за лимита хранения.');
 
   lines.push('', 'Разбивка всех соединений со сбоями по последнему типу сбоя');
   for (const { id, label, count } of types) {

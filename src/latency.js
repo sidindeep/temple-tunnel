@@ -57,7 +57,11 @@ function measureEndpointLatency(server, timeoutMs = 5000) {
   });
 }
 
-function measureTunnelLatency(proxyPort, timeoutMs = 7000, target = { host: '1.1.1.1', servername: 'cloudflare-dns.com' }, signal) {
+function proxyAuthorization({ username, password }) {
+  return 'Basic ' + Buffer.from(`${username}:${password}`).toString('base64');
+}
+
+function measureTunnelLatency(proxyPort, timeoutMs = 7000, target = { host: '1.1.1.1', servername: 'cloudflare-dns.com' }, signal, credentials) {
   if (signal?.aborted) return Promise.resolve({ status: 'cancelled', ms: null, kind: 'tunnel' });
   return new Promise((resolve) => {
     const started = process.hrtime.bigint();
@@ -83,7 +87,8 @@ function measureTunnelLatency(proxyPort, timeoutMs = 7000, target = { host: '1.1
     socket.once('error', () => finish('error'));
     socket.once('close', () => finish('error'));
     socket.once('connect', () => {
-      socket.write(`CONNECT ${target.host}:443 HTTP/1.1\r\nHost: ${target.host}:443\r\n\r\n`);
+      const authorization = credentials ? `Proxy-Authorization: ${proxyAuthorization(credentials)}\r\n` : '';
+      socket.write(`CONNECT ${target.host}:443 HTTP/1.1\r\nHost: ${target.host}:443\r\n${authorization}\r\n`);
     });
     socket.on('data', function readConnectResponse(chunk) {
       response = Buffer.concat([response, chunk]);
@@ -184,4 +189,5 @@ async function checkTunnelReadiness(port, timeoutMs = 3000, signal, options) {
   return tlsResult.status !== 'ok' ? tlsResult : dnsResult.status !== 'ok' ? dnsResult : tlsResult;
 }
 
-module.exports = { measureTcpLatency, measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness, probeStaggerMs, STAGGERED_PROBE_MS };
+module.exports = { measureTcpLatency, measureEndpointLatency, measureTunnelLatency, checkTunnelConnectivity, checkTunnelReadiness,
+  probeStaggerMs, proxyAuthorization, STAGGERED_PROBE_MS };

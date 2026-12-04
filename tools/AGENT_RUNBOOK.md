@@ -18,6 +18,10 @@ Windows build output: `artifacts/windows/`. Android APKs are built under
 `android/app/build/outputs/apk/` and copied to `artifacts/android/` for release.
 Diagnostic output belongs in `diagnostics/`. The source packaging assets are in `build/`.
 
+The Windows installer build requires x64 Windows, OpenJS-signed Node.js 24,
+and Visual Studio C++ Build Tools. `pnpm dist` builds the optional Windows
+service and its WFP helper from the checked-out sources before packaging.
+
 ### Signed online application releases
 
 The public repository and allowed download origins are configured in

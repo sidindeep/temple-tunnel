@@ -7,13 +7,16 @@ const code = source.slice(source.indexOf('async function refreshSubscription('),
 function fixture(downloaded, running = false) {
   const active = {id:'sub',source:'https://example.com',servers:[{id:'one'}],selectedServerId:'one'};
   let restarts = 0;
-  const ctx = {subscriptionUpdateInFlight:false, tunnelOperationId:0, manualDisconnectId:0,
-    manualStopSince:id=>id!==ctx.manualDisconnectId,
+  const ctx = {subscriptionUpdateInFlight:false,
+    isLocalTunnelActive: () => running,
+    serviceSession: undefined,
+    tunnel: { tunnelOperationId: () => 0, manualDisconnectId: () => 0, manualStopSince: id => id !== 0,
+      isTunnelActive: () => running, resetLatencies() {}, startTunnel: async () => { restarts++; } },
     state:{activeSubscriptionId:'sub',selectedServerId:'one',status:running?'connected':'disconnected'},
     activeSubscription:()=>active, subscriptionUrl:()=>active.source,
-    downloadSubscription:async()=>downloaded, subscriptions:()=>[active], isTunnelActive:()=>running,
+    downloadSubscription:async()=>downloaded, subscriptions:()=>[active],
     publicState:()=>ctx.state, chooseServerId:(list,id)=>list.some(s=>s.id===id)?id:list[0].id,
-    storeSubscriptions(){}, saveState:async()=>{}, startTunnel:async()=>{restarts++;},pushState(){},log(){},Map};
+    storeSubscriptions(){}, saveState:async()=>{},pushState(){},log(){},Map};
   vm.createContext(ctx);vm.runInContext(code,ctx);
   return {ctx,active,restarts:()=>restarts};
 }

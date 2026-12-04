@@ -10,6 +10,21 @@ test('native WFP errors distinguish missing layer from insufficient privileges',
   assert.match(guardError({stderr:'WFP error enumeration-open: 5'},'status').message,/администратора/);
   assert.match(guardError({code:'ENOENT'},'status').message,/не найден/);
 });
+test('service WFP commands require ownership-capable helper verbs and report foreign filters', async () => {
+  const calls = [];
+  const owner = '97c75d14-033c-42d7-a317-4bdb795ab25b';
+  const guard = createGuard('guard', async (_binary, args) => {
+    calls.push(args);
+    if (args[0] === 'status-owned') return { stdout: 'foreign' };
+    throw Object.assign(new Error(), { stderr: 'WFP error owner-mismatch: 5' });
+  }, owner);
+  await assert.rejects(guard.inspect(), { code: 'GUARD_FOREIGN' });
+  assert.equal(guard.known, false);
+  await assert.rejects(guard.clear(), { code: 'GUARD_FOREIGN' });
+  assert.deepEqual(calls, [
+    ['status-owned', '--owner', owner], ['clear-owned', '--owner', owner]
+  ]);
+});
 test('IPv6 is captured and rejected before direct LAN routes when disabled', () => {
   const config = buildConfig({...base,ipv6Policy:'block'});
   assert.ok(config.inbounds[0].address.some(address => address.includes(':')));

@@ -18,7 +18,7 @@ test('direct DNS ignores Temple TUN and disconnected adapters, ranking physical 
 
 test('Windows discovery snapshots interface DNS without changing adapter settings', async () => {
   const result = await detectWindowsDirectDns({ platform: 'win32', execute: async (exe, args, options) => {
-    assert.equal(exe, 'powershell.exe');
+    assert.match(exe, /^[a-z]:\\.*\\System32\\WindowsPowerShell\\v1\.0\\powershell\.exe$/i);
     assert.equal(options.windowsHide, true);
     assert.equal(options.timeout, 5000);
     assert.match(args.at(-1), /Get-NetRoute/);

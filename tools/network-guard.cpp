@@ -14,19 +14,23 @@
 // transactional; a failed replacement leaves the previous protection intact.
 static GUID group = {0x486be95e,0x42f2,0x40df,{0x93,0x11,0x21,0xbd,0x49,0xb8,0x58,0x6a}};
 static HANDLE engine = nullptr;
+static std::string owner;
+struct OwnedFilter { UINT64 id; bool matches; };
 static void check(DWORD code, const char* operation = "operation") { if (code) throw std::runtime_error(std::string(operation) + ": " + std::to_string(code)); }
-static std::vector<UINT64> ownedFilters(const GUID& layer) {
+static std::vector<OwnedFilter> ownedFilters(const GUID& layer) {
   HANDLE enumeration = nullptr;
   FWPM_FILTER_ENUM_TEMPLATE0 query = {}; query.providerKey = &group; query.layerKey = layer; query.actionMask = 0xffffffff;
   check(FwpmFilterCreateEnumHandle0(engine, &query, &enumeration), "enumeration-open");
-  std::vector<UINT64> ids;
+  std::vector<OwnedFilter> ids;
   try {
     for (;;) {
       FWPM_FILTER0** entries = nullptr; UINT32 count = 0;
       check(FwpmFilterEnum0(engine, enumeration, 128, &entries, &count), "enumeration-read");
       for (UINT32 i = 0; i < count; i++) {
         if (entries[i]->providerKey && *entries[i]->providerKey == group && entries[i]->subLayerKey == group)
-          ids.push_back(entries[i]->filterId);
+          ids.push_back({entries[i]->filterId, entries[i]->providerData.size == owner.size() &&
+            (owner.empty() || (entries[i]->providerData.data &&
+              std::string(reinterpret_cast<const char*>(entries[i]->providerData.data), entries[i]->providerData.size) == owner))});
       }
       FwpmFreeMemory0(reinterpret_cast<void**>(&entries));
       if (!count) break;
@@ -35,15 +39,30 @@ static std::vector<UINT64> ownedFilters(const GUID& layer) {
   FwpmFilterDestroyEnumHandle0(engine, enumeration);
   return ids;
 }
-static void clearFilters() {
+static std::vector<OwnedFilter> currentFilters() {
+  std::vector<OwnedFilter> filters;
   for (auto layer : {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6})
-    for (auto id : ownedFilters(layer)) check(FwpmFilterDeleteById0(engine, id), "filter-delete");
+    for (auto entry : ownedFilters(layer)) filters.push_back(entry);
+  return filters;
+}
+static bool readOwner(const wchar_t* value) {
+  std::wstring token(value);
+  if (!owner.empty() || token.size() != 36) return false;
+  for (size_t i = 0; i < token.size(); ++i) {
+    wchar_t c = token[i];
+    bool separator = i == 8 || i == 13 || i == 18 || i == 23;
+    if (separator ? c != L'-' : !(c >= L'0' && c <= L'9') && !(c >= L'a' && c <= L'f')) return false;
+  }
+  for (auto c : token) owner.push_back(static_cast<char>(c));
+  return true;
 }
 static void filter(const GUID& layer, bool permit, UINT64 priority, std::vector<FWPM_FILTER_CONDITION0> conditions) {
   FWPM_FILTER0 f = {}; UuidCreate(&f.filterKey);
   f.displayData.name = const_cast<wchar_t*>(L"Temple Tunnel network protection");
   f.providerKey = &group; f.subLayerKey = group; f.layerKey = layer;
   f.flags = FWPM_FILTER_FLAG_PERSISTENT;
+  f.providerData.size = static_cast<UINT32>(owner.size());
+  if (!owner.empty()) f.providerData.data = reinterpret_cast<UINT8*>(&owner[0]);
   f.action.type = permit ? FWP_ACTION_PERMIT : FWP_ACTION_BLOCK;
   f.weight.type = FWP_UINT64; f.weight.uint64 = &priority;
   f.numFilterConditions = static_cast<UINT32>(conditions.size()); f.filterCondition = conditions.data();
@@ -64,9 +83,12 @@ static void application(const GUID& layer, const std::wstring& file, bool permit
 int wmain(int argc, wchar_t** argv) {
   bool transaction = false;
   try {
-    if (argc == 2 && std::wstring(argv[1]) == L"--version") { std::cout << "TempleGuard 2\n"; return 0; }
+    if (argc == 2 && std::wstring(argv[1]) == L"--version") { std::cout << "TempleGuard 3\n"; return 0; }
     if (argc < 2) return 64;
     std::wstring action = argv[1];
+    bool scoped = action == L"clear-owned" || action == L"apply-owned" ||
+      action == L"validate-owned" || action == L"status-owned";
+    if (scoped) action.resize(action.size() - 6);
     if (action != L"clear" && action != L"apply" && action != L"validate" && action != L"status") return 64;
     std::wstring mode, tun;
     std::vector<std::wstring> allow, protect;
@@ -77,15 +99,20 @@ int wmain(int argc, wchar_t** argv) {
         if (i + 1 >= argc) return 64;
         if (std::wstring(argv[i]) == L"--allow") allow.push_back(argv[i+1]);
         else if (std::wstring(argv[i]) == L"--protect") protect.push_back(argv[i+1]);
+        else if (std::wstring(argv[i]) == L"--owner") { if (!readOwner(argv[i+1])) return 64; }
         else return 64;
       }
       if (mode == L"selected" && protect.empty()) return 64;
-    }
+    } else if (argc != 2 && (argc != 4 || std::wstring(argv[2]) != L"--owner" || !readOwner(argv[3]))) return 64;
+    if (scoped == owner.empty()) return 64;
     check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, nullptr, &engine), "engine-open");
     if (action == L"status") {
-      bool active = !ownedFilters(FWPM_LAYER_ALE_AUTH_CONNECT_V4).empty();
-      active = !ownedFilters(FWPM_LAYER_ALE_AUTH_CONNECT_V6).empty() || active;
-      std::cout << (active ? "active" : "off") << "\n";
+      check(FwpmTransactionBegin0(engine, FWPM_TXN_READ_ONLY)); transaction = true;
+      auto filters = currentFilters();
+      bool foreign = false;
+      for (auto entry : filters) foreign = foreign || !entry.matches;
+      check(FwpmTransactionCommit0(engine)); transaction = false;
+      std::cout << (filters.empty() ? "off" : foreign && !owner.empty() ? "foreign" : "active") << "\n";
       FwpmEngineClose0(engine); return 0;
     }
     check(FwpmTransactionBegin0(engine, 0)); transaction = true;
@@ -96,7 +123,9 @@ int wmain(int argc, wchar_t** argv) {
     s.flags = FWPM_SUBLAYER_FLAG_PERSISTENT; s.weight = 0xfffe;
     s.displayData.name = const_cast<wchar_t*>(L"Temple Tunnel protection");
     result = FwpmSubLayerAdd0(engine,&s,nullptr); if (result != FWP_E_ALREADY_EXISTS) check(result);
-    clearFilters();
+    auto filters = currentFilters();
+    for (auto entry : filters) if (!entry.matches) check(ERROR_ACCESS_DENIED, "owner-mismatch");
+    for (auto entry : filters) check(FwpmFilterDeleteById0(engine, entry.id), "filter-delete");
     if (action == L"apply" || action == L"validate") {
       NET_LUID luid = {}; if (tun != L"-") check(ConvertInterfaceAliasToLuid(tun.c_str(), &luid));
       for (auto layer : {FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6}) {

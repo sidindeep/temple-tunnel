@@ -22,11 +22,11 @@ test('an actual route reject is recorded once for TUN and exported without desti
   assert.match(formatJournalActivity(snapshot), /Browser\.exe\tUDP/);
   assert.doesNotMatch(formatJournalActivity(snapshot), /private\.example|192\.0\.2/);
 });
-const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+const source=fs.readFileSync(require.resolve('../src/tunnel-controller'),'utf8');
 function verificationFixture(status, freshAuth = false) {
  const child={exitCode:null,authErrorCount:4};
  const context=vm.createContext({Date,setTimeout,connectionError,connectionErrorMessages,
-  xrayProcess:null,waitForLocalPort:async()=>{},log:()=>{},
+  xrayProcess:null,waitForLocalPort:async()=>{},host:{log:()=>{}},
   checkTunnelReadiness:async()=>{if(freshAuth)child.authErrorCount++;return {status,ms:12};}});
  vm.runInContext(source.slice(source.indexOf('async function waitForVerifiedTunnel('),source.indexOf('function waitForProcessExit(')),context);
  return ()=>context.waitForVerifiedTunnel(child,12345);
@@ -86,8 +86,8 @@ test('journal identifies the Wintun collision without retaining raw core output'
 });
 
 test('network permission errors cannot poison a running TUN or combine across log lines',()=>{
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:()=>{}});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:()=>{}}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box',Buffer.from('INFO Wintun initialized\nERROR outbound: dial tcp: operation not permitted\n'));
  assert.equal(child.localFailure,undefined);
@@ -99,8 +99,8 @@ test('network permission errors cannot poison a running TUN or combine across lo
 });
 
 test('DNS transport startup errors are local configuration failures with their safe reason',async()=>{
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:()=>{}});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:()=>{}}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box','FATAL start service: start dns/udp[dns-direct]: detour to an empty direct outbound makes no sense','stderr');
  assert.equal(child.localFailure,undefined);
@@ -110,8 +110,8 @@ test('DNS transport startup errors are local configuration failures with their s
 });
 test('core output tracking stores only counts and fixed diagnostic categories',()=>{
  const logs=[];
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:message=>logs.push(message)});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:message=>logs.push(message)}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box','ERROR open interface take too much time to finish! private.example token=secret','stderr');
  assert.equal(child.startupLineCounts.stderr,1);
@@ -124,10 +124,10 @@ test('sing-box resets use the matching application and outbound without disclosi
   const logs = [];
   const journalActivity = createJournalActivity();
   const context = vm.createContext({
-    Date, coreDiagnostic, isLocalCoreFailure, readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS, journalActivity,
-    log: message => logs.push(message)
+    Date, coreDiagnostic, isLocalCoreFailure, readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS,
+    host: { journalActivity, log: message => logs.push(message) }
   });
-  vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('), source.indexOf('function corePath(')), context);
+  vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('), source.indexOf('function chooseTunAddress(')), context);
   const child = { singBoxConnections: new Map() };
   const emit = (head, body) => context.readDiagnosticCoreLog(child, 'sing-box', head + body, 'stderr');
   const reset = 'connection: connection download closed: read tcp 192.0.2.10:12->[2001:db8::1]:443: connection reset by peer';

@@ -3,12 +3,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
+const { createJournalActivity } = require('../src/journal-activity');
 
 // Small DOM adapter exercises renderer events without Electron or a real VPN.
 class Element {
   constructor() {
     this.children = []; this.listeners = {}; this.attributes = {};
     this.dataset = {}; this.value = ''; this.textContent = ''; this.className = '';
+    this.style = { setProperty(name, value) { this[name] = value; } };
     this.classList = {
       contains: name => this.className.split(' ').includes(name),
       toggle: (name, enabled) => {
@@ -21,6 +23,8 @@ class Element {
     };
   }
   append(...children) { this.children.push(...children); }
+  get options() { return this.children; }
+  cloneNode() { return Object.assign(new Element(), { className: this.className, style: { ...this.style } }); }
   replaceChildren(...children) { this.children = children; }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
@@ -70,7 +74,7 @@ async function fixture(overrides = {}) {
       state = { ...state, servers: state.servers.map(server => server.id === serverId ? { ...server, favorite } : server) };
       return state;
     },
-    toggleTunnel: async () => { calls.push('power'); return state; },
+    setTunnelEnabled: async () => { calls.push('power'); return state; },
     pingServers: async () => { calls.push('ping'); return state; },
     openProcessPicker: async () => { calls.push('process-picker'); },
     addDirectRoute: async domain => {
@@ -94,12 +98,36 @@ async function fixture(overrides = {}) {
     createElementNS: namespaceURI => Object.assign(new Element(), { namespaceURI }),
     addEventListener() {}
   };
+  const intervals = new Map();
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../src/renderer/app.js'), 'utf8'), {
-    document, window: { temple }, setInterval() {}, console
+    document, window: { temple }, setInterval: callback => intervals.set(callback.name, callback), console
   });
   await new Promise(resolve => setImmediate(resolve));
-  return { nodes, nav, calls, update: patch => { state = { ...state, ...patch }; changed(state); } };
+  return { nodes, nav, calls, intervals, snapshot: () => state, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
+
+test('connection log loads service diagnostics on navigation and refreshes only while visible', async () => {
+  let requests = 0;
+  const startup = '18:50:50  Запуск Temple Tunnel';
+  const { nodes, nav, intervals, update } = await fixture({
+    getRecentLogs: async () => [startup, `18:50:52  Запись службы ${++requests}`]
+  });
+  const refresh = intervals.get('refreshRecentLogs');
+  const output = nodes.get('logOutput');
+  update({ serviceMode: true, logs: [startup] });
+  await refresh();
+  assert.equal(requests, 0);
+  nav.find(button => button.dataset.page === 'logs').click();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(output.textContent, `${startup}\n18:50:52  Запись службы 1`);
+  update({ status: 'connected' });
+  assert.match(output.textContent, /Запись службы 1$/);
+  await refresh();
+  assert.match(output.textContent, /Запись службы 2$/);
+  nav.find(button => button.dataset.page === 'home').click();
+  await refresh();
+  assert.equal(requests, 2);
+});
 
 test('subscription card shows remaining quota and paste fills a masked field without submitting', async () => {
   let clipboardReads = 0;
@@ -306,6 +334,45 @@ test('home controls share connection actions, mode validation and state updates'
   assert.match(nodes.get('homeEmptyServers').textContent, /Добавьте подписку/);
 });
 
+test('power animates immediately, accepts cancellation and ignores acknowledgements of earlier clicks', async () => {
+  const commands = [];
+  const deferred = [];
+  const nextTurn = () => new Promise(resolve => setImmediate(resolve));
+  const { nodes, update, snapshot } = await fixture({
+    setTunnelEnabled(enabled) {
+      commands.push(enabled);
+      return new Promise(resolve => deferred.push(resolve));
+    }
+  });
+  const button = nodes.get('homePowerButton');
+  const status = nodes.get('homeConnectionStatus');
+  const first = button.click();
+  assert.equal(button.classList.contains('busy'), true);
+  assert.equal(status.textContent, 'Подключение…');
+  const second = button.click();
+  assert.equal(button.classList.contains('busy'), false);
+  assert.equal(button.disabled, false);
+  const third = button.click();
+  assert.equal(button.classList.contains('busy'), true);
+
+  await nextTurn();
+  assert.deepEqual(commands, [true]);
+  update({ status: 'disconnected', error: 'Superseded connection' });
+  assert.equal(status.textContent, 'Подключение…');
+  assert.equal(nodes.get('errorBanner').hidden, true);
+  deferred.shift()({ ...snapshot(), status: 'connected', error: '' });
+  await first;
+  assert.deepEqual(commands, [true, false]);
+  assert.equal(status.textContent, 'Подключение…');
+  deferred.shift()({ ...snapshot(), status: 'disconnected', error: '' });
+  await second;
+  assert.deepEqual(commands, [true, false, true]);
+  deferred.shift()({ ...snapshot(), status: 'connecting', error: '' });
+  await third;
+  update({ status: 'connected', error: '' });
+  assert.equal(status.textContent, 'Подключено');
+});
+
 test('process button opens a separate picker window', async () => {
   const { nodes, calls } = await fixture();
   await nodes.get('listProcessesButton').click();
@@ -380,4 +447,43 @@ test('site tab adds and removes exceptions in full protection without switching 
   assert.equal(list.children.length, 0);
   assert.match(nodes.get('siteExceptionStatus').textContent, /Исключений пока нет/);
   assert.deepEqual(calls, [{ addDirectRoute: 'example.com' }, { removeDirectRoute: 'example.com' }]);
+});
+
+test('journal highlights VPN downtime on the plot independently of connection failures', async () => {
+  const minute = 60_000;
+  const start = Date.UTC(2026, 0, 1, 12);
+  let now = start;
+  const journal = createJournalActivity(() => now);
+  now = start + minute;
+  journal.recordFailure({ application: 'Browser.exe', route: 'vpn' }, 'reset');
+  now = start + 2.5 * minute;
+  journal.recordVpn('outage-confirmed');
+  journal.recordFailure({ application: 'Mail.exe', route: 'vpn' }, 'reset');
+  now = start + 4 * minute;
+  journal.recordVpn('recovered');
+  journal.recordFailure({ application: 'Browser.exe', route: 'vpn' }, 'reset');
+  now = start + 15 * minute;
+
+  const { nodes, nav, intervals } = await fixture({
+    getJournalActivity: async (filter, minutes) => journal.snapshot(filter, minutes)
+  });
+  const filter = nodes.get('journalFailureFilter');
+  filter.value = 'all';
+  nodes.get('journalPeriod').value = '15';
+  nav.find(button => button.dataset.page === 'logs').click();
+  await new Promise(resolve => setImmediate(resolve));
+
+  const chart = nodes.get('journalTimeline');
+  assert.deepEqual(chart.children.flatMap((bucket, index) => 'outage' in bucket.dataset ? [index] : []), [2, 3]);
+  assert.match(chart.children[3].title, /VPN был недоступен/);
+  const overlay = nodes.get('journalOutageOverlay').children[0];
+  const track = nodes.get('journalOutageTrack').children[0];
+  assert.equal(overlay.style['--journal-outage-start'], track.style['--journal-outage-start']);
+  assert.equal(overlay.style.right, track.style.right);
+
+  filter.value = 'timeout';
+  await intervals.get('refreshJournalActivity')();
+  assert.equal(nodes.get('journalActivityTotal').textContent, '0');
+  assert.equal(nodes.get('journalOutageDuration').textContent, '1 мин 30 с');
+  assert.equal(nodes.get('journalOutageOverlay').children.length, 1);
 });

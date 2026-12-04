@@ -11,7 +11,7 @@ const { isVlessPlaceholder } = require('../src/subscription');
 async function temporaryStore(work) {
   const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'temple-settings-'));
   try { await work(path.join(directory, 'settings.json')); }
-  finally { await fs.rm(directory, { recursive: true, force: true }); }
+  finally { await fs.rm(directory, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); }
 }
 
 test('failed replacement leaves the prior settings and backup intact', () => temporaryStore(async file => {
@@ -52,7 +52,7 @@ test('startup keeps unreadable encrypted settings and offers a valid backup', ()
     createSettingsStore, fsp: fs, saveQueue: Promise.resolve(),
     safeStorage: { isEncryptionAvailable: () => true, decryptString: () => { throw Error('synthetic DPAPI failure'); } },
     state: { mode:'bypass', selectedApplications:[], bypassApplications:[], connectionStrategy:'auto' },
-    subscriptionCache:undefined, connectionMemory:{},
+    subscriptionCache:undefined, tunnel: { useState() {}, loadHistory() {}, history: () => ({}) },
     normalizeRouting: value => value, normalizeDns: value => value,
     normalizeKillSwitch: value => value, normalizeIpv6: value => value,
     normalizeDnsPolicy: value => value, normalizeApplicationList: value => value,
@@ -89,7 +89,7 @@ test('settings load skips cached placeholders and retains per-subscription favor
       safeStorage: { isEncryptionAvailable: () => true, encryptString: value => Buffer.from(value),
         decryptString: value => value.toString() },
       state: { mode: 'bypass', connectionStrategy: 'auto', selectedApplications: [], bypassApplications: [] },
-      saveQueue: Promise.resolve(), subscriptionCache: undefined, connectionMemory: {}, pushState() {},
+      saveQueue: Promise.resolve(), subscriptionCache: undefined, tunnel: { useState() {}, loadHistory() {}, history: () => ({}) }, pushState() {},
       publicState: () => context.state,
       normalizeRouting: value => value, normalizeDns: value => value, normalizeKillSwitch: value => value,
       normalizeIpv6: value => value, normalizeDnsPolicy: value => value, normalizeApplicationList: value => value
