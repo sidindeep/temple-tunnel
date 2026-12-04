@@ -98,6 +98,15 @@
 
 ## Git
 
+- Preserve published history on `master`, `main`, and the repository's default
+  branch. Never force-push (including `--force-with-lease`), delete/recreate the
+  branch, or bypass this rule through refspecs, mirror pushes, APIs or host
+  settings. Before push, fetch and pull/merge upstream changes if needed,
+  preserving both histories; no pull request is required by this rule. Stop on
+  conflicts or obstructing local changes; verify fast-forward ancestry and push
+  normally, never retry with force. Repair with new commits or `revert`. Ordinary
+  sync/repair/push requests do not authorize rewriting. Follow
+  `patterns/GIT_WORKFLOW.md#preserve-published-main-branch-history`.
 - Keep rebuildable builds, frontend bundles, installers, and intermediate
   output in dedicated ignored directories; exclude them from staging, commits,
   and pushes to source repositories unless an exact project-specific exception
@@ -146,8 +155,10 @@
   `gi only push all` remains push-only.
 - Inventory with `git status --short --untracked-files=all` and reconcile the
   staged diff with the resolved selection before committing; do not commit
-  excluded staged changes or silently reset the user's index. Report each
-  remaining changed path with its exclusion reason or blocker after finish.
+  excluded staged changes or silently reset the user's index. Report remaining
+  changes grouped by directory and exclusion reason, with file counts; identify
+  individual paths for specific blockers or on request. Keep the full path
+  inventory internally.
   Eligible selected residue means incomplete work. Explain expected ignored
   files with `git check-ignore` instead of force-adding them.
 - Git finish does not authorize new implementation, test-expectation rewrites,
@@ -551,6 +562,11 @@ or:
 
 ## Verification
 
+- Complete required checks and the enabled final review internally before one
+  final response. Do not send a provisional final, expose successful review
+  reminders or repeat an unchanged result after routine review. Use Markdown
+  without raw HTML; summarize large file inventories by count, directory and
+  reason, retaining requested detail and specific blockers.
 - Reread edited files after changes.
 - Run the fastest relevant check first.
 - Record checks run and failures in the handoff summary.

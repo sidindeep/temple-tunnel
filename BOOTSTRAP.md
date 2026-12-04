@@ -53,9 +53,25 @@ name, or local checkout:
   -TargetPath <current-project-root>
 ```
 
-The installer creates missing files and preserves existing files. When a target
+The installer creates missing files and preserves project-owned content. It
+merges only the marked mandatory context block into an existing `AGENTS.md`.
+It also merges GI lifecycle handlers into `.codex/hooks.json`, preserving other
+hooks. See [activation and live verification](docs/gi-lifecycle-hooks.md).
+Configured files alone do not prove that the running host trusts or runs hooks.
+It also installs the [OpenCode adapter](docs/gi-opencode-hooks.md). Record verified
+file installation separately from host activation under the
+[startup applicability rules](patterns/AGENTS_RUNTIME/07-startup.md);
+another host's unavailable trust/live checks do not block the update checkpoint.
+When a target
 already has instruction files, inspect and merge missing rules deliberately
 instead of overwriting project-owned content.
+
+For Unity targets, the installer also runs `tools/ensure-unity-mcp.ps1`.
+Bootstrap authorizes its bounded automatic host/client setup and installation
+of missing Pipeline in the active project, under
+`patterns/AGENTS_RUNTIME/20-unity-projects.md`. It preserves unrelated settings,
+uses a stable user-local copy, and reports readiness separately from setup.
+Non-Unity targets perform no Unity host or package operations.
 
 After the core bootstrap, ask whether the project should connect an available
 task-manager plan adapter or use `none`, as required by the full bootstrap

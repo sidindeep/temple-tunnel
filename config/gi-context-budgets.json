@@ -6,10 +6,12 @@
   "metadata_max_bytes": 5500,
   "runtime_module_max_bytes": 12000,
   "section_max_chars": 6000,
+  "mandatory_hook_max_chars": 8000,
   "git_snapshot_max_chars": 4000,
-  "start_packet_max_chars": 34000,
+  "start_packet_max_chars": 35000,
   "route_packet_default_max_chars": 36000,
   "route_packet_overrides": {
-    "info": 46000
+    "info": 46000,
+    "refactor": 48000
   }
 }

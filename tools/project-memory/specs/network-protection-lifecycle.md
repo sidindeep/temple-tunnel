@@ -1,6 +1,11 @@
 # Network protection lifecycle
 
-Last verified: 2026-10-14 (source and automated checks; live coexistence pending).
+Last verified: 2026-10-16 (source and automated checks; live service/routing checks pending).
+
+Since 0.15.0 the owner is `src/runtime.js` in the Windows service. GUI closure
+does not stop the tunnel or clear WFP. References to application exit in older
+verification history describe the pre-service client. Current lifetime and
+storage contract: [windows-service.md](windows-service.md).
 
 ## Invariants
 
@@ -10,8 +15,8 @@ Last verified: 2026-10-14 (source and automated checks; live coexistence pending
   or replace WFP filters.
 - `session` protection is active while connecting, connected, recovering, or
   failed after an attempted protected connection. A normal manual disconnect or
-  normal application exit clears it, including when encrypted logging is unavailable.
-- `always` protection remains active after disconnect and normal exit. Changing
+  normal service exit clears it, including when encrypted logging is unavailable.
+- `always` protection remains active after disconnect and normal service exit. Changing
   `always` to `session` while disconnected clears the persistent filters.
 - A manual disconnect supersedes reconnection started by a core update, a
   delayed settings or subscription save, and delayed application/routing edits.

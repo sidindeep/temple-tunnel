@@ -136,6 +136,8 @@
 - After meaningful work on a feature, workflow, business rule, data model, or
   architecture, update the relevant project-memory specification in the same
   scoped change. A handoff summary does not replace durable project memory.
+  For storage structure or shared product settings changes, follow the status
+  rule in `09-project-memory-operations.md`.
 - After a meaningful code or configuration batch, verify source-of-truth
   consistency across backend, frontend, tests, docs, generated examples, build
   metadata, and project-memory specs that can carry the same default, policy,
@@ -144,12 +146,13 @@
 - Do not print large logs. Prefer tails and targeted error searches.
 - For verification, count or query HTML elements programmatically instead of
   printing the whole HTML document.
-- Do not produce broad artifacts, such as zip archives, or run full check
-  matrices unless the user explicitly asks for that scope.
+- Do not produce broad artifacts, such as zip archives, unless the user asks
+  for that scope. Follow the authorization boundary in `15-verification.md`
+  for heavy verification runs.
 - Split multi-step R&D into separate tasks when later steps do not need the
   full previous reasoning trace.
-- Broader scans, longer logs, or larger check suites are acceptable for incident
-  debugging, explicit user requests, release checks, or unclear failures after
-  targeted searches.
+- Broaden targeted reads or log excerpts when needed for incident debugging,
+  explicit requests, release checks, or unresolved failures. Check-suite scope
+  remains subject to the mandatory completion gate.
 - Final responses should summarize only the changes, checks, and current status;
   do not restate the full investigation context.

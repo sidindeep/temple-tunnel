@@ -12,7 +12,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyDelay = 0, switchError, switchDelay = 0, allOffline = false, xhttp = false, reserveDelay = 0, hysteria = false, realityXray = false, ipv6Disabled = false } = {}) {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'temple-lifecycle-'));
-  const sourcePath = path.join(__dirname, '../src/main.js');
+  const sourcePath = path.join(__dirname, '../src/runtime.js');
   const realRequire = createRequire(sourcePath);
   const seen = { notices: [], probes: [], switches: [], logs: [], tunStarts: 0, tunNames:[], saves: 0, verified: 0, online: true, reserveChecks:0, healthChecks:0,
     interfaces: {Ethernet:[{family:'IPv4',internal:false,address:'192.0.2.10',mac:'02:00:00:00:00:01'}]} };
@@ -27,7 +27,7 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
       if(name==='./windows-ipv6')return {detectWindowsIPv6:async()=>({disabled:ipv6Disabled,status:'read',components:ipv6Disabled?4294967295:0})};
       if(name==='./windows-dns')return {detectWindowsDirectDns:async()=>({server:'192.0.2.53',source:'windows-interface',interfaceName:'Ethernet'})};
       if(name==='./connection-notices')return {createConnectionNotices:()=>realRequire(name).createConnectionNotices((title,body)=>seen.notices.push({title,body}))};
-      if(name==='electron')return {net:{isOnline:()=>seen.online},dialog:{showMessageBox:async()=>({response:0})},app:{getVersion:()=>realRequire('../package.json').version,disableHardwareAcceleration(){},requestSingleInstanceLock:()=>true,
+      if(name==='./service-platform')return {events:new EventEmitter(),app:{isOnline:()=>seen.online,getVersion:()=>realRequire('../package.json').version,disableHardwareAcceleration(){},requestSingleInstanceLock:()=>true,
         on(name,handler){handlers[`app:${name}`]=handler;},quit(){seen.quits=(seen.quits||0)+1;},whenReady:()=>({then(){}})},
         ipcMain:{handle:(name,handler)=>{handlers[name]=handler;}}};
       if(name==='./tunnel-pool')return {...realRequire(name),selectOutbound:async(_pool,id,signal)=>{
@@ -454,7 +454,7 @@ test('manual stop during subscription selection prevents the late restart',async
   const h=await harness();
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function selectSubscription('),source.indexOf('async function refreshSubscription(')),h.context);
     vm.runInContext(`subscriptions=()=>[{id:'sub',servers:profiles},{id:'other',servers:profiles}];
       saveState=()=>new Promise(resolve=>{globalThis.releaseSave=resolve;});`,h.context);
@@ -473,7 +473,7 @@ test('deleting the final subscription clears session protection',async()=>{
   const h=await harness();fakeGuard(h,'session');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
@@ -485,7 +485,7 @@ test('deleting the final subscription retains permanent protection',async()=>{
   const h=await harness();fakeGuard(h,'always');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
@@ -497,7 +497,7 @@ test('failed session cleanup is reported after deleting the final subscription',
   const h=await harness();fakeGuard(h,'session');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')),h.context);
     vm.runInContext('networkGuard.clear=async()=>{throw Error("Firewall cleanup failed");}',h.context);
     await assert.rejects(h.context.deleteSubscription('sub'),/Firewall cleanup failed/);

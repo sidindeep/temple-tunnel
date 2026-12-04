@@ -33,6 +33,41 @@
   Keep the user-facing output to one compact status line or include it in the
   first substantive reply. That compact status must explicitly include the
   pending migration count, including `0` when no migrations are pending.
+- Treat the update checker as policy evidence and a handoff to agent execution,
+  not as the migration executor. When enabled and pending, read the listed
+  accepted migrations, apply and verify their file changes, then record metadata
+  before task-specific work; require no extra command or confirmation. Recheck
+  the installed version and pending count after recording. If a legacy startup
+  helper only prints availability, run the checker or read metadata directly and
+  continue this flow. A helper's unsupported `-Apply`, notice-only behavior, or
+  absence of an executor does not disable automatic application.
+- Claim that automatic application is disabled only when current metadata has
+  JSON boolean `false` at `update_check.auto_apply_pending_migrations` or
+  `update_check.enabled`; cite the exact file path, key, and value. Missing keys
+  mean enabled. Invalid JSON or non-boolean values mean unverified policy and a
+  concrete configuration blocker. Distinguish policy, execution, and blockers:
+  say "updates not applied: <verified reason>" if execution did not complete;
+  never invent a user opt-out or report an unchecked pending count as zero.
+- Separate migration installation from host activation. Read the accepted
+  `migrations/README.md` applicability contract with pending migrations; it
+  governs historical Verify And Record wording. Merge the ordered batch before
+  recording, including later host adapters. Verify installed files, local merges,
+  and applicable installation checks, then record the batch with `-RecordApplied`
+  and recheck the pending count. Missing/conflicting files or failed installation
+  checks block recording; unavailable host activation does not.
+- Report configured, active/trusted, and live-tested status separately for each
+  host. Codex `/hooks`, `hooks/list`, trust, CLI omission and Desktop service
+  tests apply only to Codex; OpenCode plugin loading and response-loop checks
+  apply only to OpenCode. An unavailable host/reload/trust/live test leaves that
+  runtime unverified, not the installed migration pending. Never infer runtime
+  readiness from a checkpoint or zero pending count. Source-library regressions
+  belong to library maintenance, not every consuming project's startup. If the
+  task explicitly requires activation or live verification, keep that requirement
+  unfinished until verified; use the manual fallback meanwhile.
+- For Unity projects, follow `20-unity-projects.md` automatic host setup after
+  initialization/updates and once on the first task of a session, even when
+  accepted versions match. This is separate from the zero-pending update check;
+  reuse bootstrap/context-builder setup evidence instead of running it twice.
 - Before implementation, derive the task goal and observable success criteria
   from the user's request and relevant project context. A clear bounded fix,
   review, or instruction edit is sufficient without a project-goal interview.

@@ -1,5 +1,5 @@
 {
-  "instruction_kit_version": "2026.10.14.1",
+  "instruction_kit_version": "2026.12.04.2",
   "source": "https://github.com/Dimosfil/general-instructions.git",
   "installed_at": "2026-09-16T16:46:49.6032224+03:00",
   "config_service": {
@@ -13,6 +13,7 @@
     "auto_apply_pending_migrations": true
   },
   "copied_files": [
+    "patterns/AGENTS_RUNTIME/20-unity-projects.md",
     "AGENTS.md",
     "COMMANDS.md",
     "tools/AGENT_WORKING_AGREEMENTS.md",
@@ -96,13 +97,35 @@
     "templates/MODULE_CONTRACT.template.md",
     "patterns/AGENTS_RUNTIME/09-full-testing.md",
     "templates/PROJECT_TESTING.template.md",
-    "patterns/SENIOR_AGENT_ENGINEERING_STANDARD.md"
+    "patterns/SENIOR_AGENT_ENGINEERING_STANDARD.md",
+    ".codex/hooks.json",
+    ".opencode/plugins/gi-lifecycle.js",
+    "config/unity-mcp.json",
+    "docs/gi-lifecycle-hooks.md",
+    "docs/gi-opencode-hooks.md",
+    "docs/unity-mcp-router.md",
+    "patterns/AGENTS_RUNTIME/15-final-review.md",
+    "tools/ensure-unity-mcp.ps1",
+    "tools/invoke-gi-lifecycle-hook.ps1",
+    "tools/project-memory/specs/authorization-and-verification.md",
+    "tools/project-memory/specs/git-finish.md",
+    "tools/project-memory/specs/integration-contracts/opencode-gi-lifecycle.md",
+    "tools/project-memory/specs/integration-contracts/unity-mcp-routing.md",
+    "tools/project-memory/specs/task-completion-review.md",
+    "tools/project-memory/verification-preferences.json",
+    "tools/select-task-verification.ps1",
+    "tools/unity-mcp-router.mjs",
+    "tools/verify-unity-mcp.mjs",
+    "templates/CONNECTED_PROJECTS.template.md"
   ],
+  "unity_mcp": {
+    "enabled": true
+  },
   "migration_state": {
     "schema_version": 2,
-    "applied_through": "2026.10.14.1__warn_before_third_party_service_launch",
+    "applied_through": "2026.12.04.2__record_storage_and_settings_status",
     "additional_applied_migrations": [],
     "skipped_migrations": []
   },
-  "last_update_check_at": "2026-10-14T13:35:23+03:00"
+  "last_update_check_at": "2026-12-04T22:24:32+03:00"
 }

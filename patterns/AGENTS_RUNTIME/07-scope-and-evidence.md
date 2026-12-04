@@ -1,5 +1,50 @@
 ## Scope, Evidence, And Filesystem Boundaries
 
+- For read-only database searches, including raw requests, interpret a supplied
+  textual name or identifier as a partial-match search by default. Use the
+  project's documented search fields and matching rules; without a more specific
+  contract, use case-insensitive literal substring matching in the relevant
+  name/identifier fields (for example, parameterized PostgreSQL `ILIKE`). Escape
+  LIKE wildcard characters in literal input unless a pattern was explicitly
+  requested. Use exact equality only when the user explicitly requests it, such
+  as `ТОЧНО!`, `точное совпадение`, `exact`, or supplies an explicit SQL predicate;
+  preserve a user-supplied query's semantics. Do not infer exact intent merely
+  from quotes or an identifier-looking term. An empty equality lookup does not
+  establish absence for a partial-match request. Show the actual query/filter
+  and all matching rows within disclosed limits; do not silently select one
+  variant or provider, or claim a unique entity when several match. Preserve
+  other requested filters and raw values. This discovery default does not
+  broaden targets for updates, deletes, permissions or other mutations.
+- Treat requests to show database data as `raw`, `рау`, or raw table rows as
+  requests to execute a read-only selection directly from the requested table
+  and show the returned rows as stored. Render `raw` / `рау` by default as a
+  horizontal Markdown table directly in the response, with original column
+  names across the header and one database record per table row. Use Markdown
+  table syntax with a header separator row, outside code fences, so the viewer
+  renders a table rather than a code block. Do not substitute a JSON array,
+  object dump, list or attachment for that table unless explicitly requested;
+  even a single record or a tool/driver returning JSON keeps the table default.
+  Preserve the query result's column order (schema order for `SELECT *`)
+  and returned row order. Do not transpose results into field/value rows or
+  record/provider columns, group records into comparison cards, split the
+  result into separate per-record tables, or omit columns to fit the viewport
+  unless explicitly requested. Keep wide results as one complete table; allow
+  the viewer to scroll horizontally where supported. Render JSON only when
+  explicitly requested, such as `raw JSON`,
+  `рау JSON` or `рау джисон`. Keep the same selected rows, columns and values
+  in either format; table presentation does not authorize data transformation.
+  Preserve original column names and
+  values, including NULLs, empty strings, duplicates and stored precision;
+  do not replace the result with a summary, aggregation, deduplication, joins,
+  calculated fields, renamed columns or normalized/formatted values unless
+  explicitly requested. Apply only requested filters, column selections and
+  ordering. Show all columns when no column selection is requested. Identify
+  the source table and executed query; disclose any pagination, row limit,
+  truncation or unavoidable display conversion and do not present a partial
+  result as complete. Respect access and secret boundaries and disclose any
+  withheld fields. If database access is unavailable, report that blocker;
+  label example SQL or invented example rows as illustrative, never as an
+  executed selection or actual database data.
 - Treat screenshots, logs, pasted errors, or other bug evidence as requests for
   analysis first. Explain the likely issue and ask what action the user wants
   before editing files, unless the user explicitly says to fix it, such as

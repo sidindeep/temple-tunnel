@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('temple', {
   getState: () => ipcRenderer.invoke('state:get'),
+  startService: () => ipcRenderer.invoke('service:start'),
   restoreSettingsBackup: () => ipcRenderer.invoke('storage:restore-backup'),
   setSubscription: (subscription) => ipcRenderer.invoke('subscription:set', subscription),
   updateSubscription: (subscription) => ipcRenderer.invoke('subscription:update', subscription),

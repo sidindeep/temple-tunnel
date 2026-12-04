@@ -1,5 +1,8 @@
 # Project Memory
 
+Windows GUI/service ownership and migration: [specification](specs/windows-service.md)
+and [architecture migrations](architecture-migrations.md).
+
 This folder stores implementation-driving project knowledge for AI agents.
 
 Use it for verified behavior, rules, and implementation contracts that should
@@ -355,6 +358,15 @@ Include:
 Update progress as meaningful steps complete. Keep plans task-relevant and avoid
 full diffs, large logs, generated outputs, secrets, credentials, or private
 production data.
+
+## GI Contracts
+
+- [Task completion review](specs/task-completion-review.md) is enabled by default.
+  Its preference lives in [verification-preferences.json](verification-preferences.json).
+- [Authorization and verification](specs/authorization-and-verification.md)
+- [Git finish](specs/git-finish.md)
+- [OpenCode lifecycle](specs/integration-contracts/opencode-gi-lifecycle.md)
+- [Unity MCP routing](specs/integration-contracts/unity-mcp-routing.md)
 
 ## Rule
 

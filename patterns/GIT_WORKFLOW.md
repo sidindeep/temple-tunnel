@@ -106,6 +106,32 @@ language preferences.
   the current project.
 - Prefer `git diff --stat` and targeted file checks over full diff dumps.
 
+## Preserve Published Main-Branch History
+
+- Never rewrite published history or delete/recreate `master`, `main`, or the
+  default branch. This covers force flags (including leases), `+` refspecs,
+  mirror pushes and API/UI updates. Do not replace published commits after
+  amend/rebase/reset/filter. Ordinary finish/sync/repair requests grant no exception.
+- Treat a push request as authorization to fetch and integrate the current
+  branch's upstream before pushing; no pull request is required by this rule.
+  Preserve explicit project requirements for pull requests when present.
+- Fetch the actual destination. If upstream has new commits, pull/merge them:
+  fast-forward when possible, otherwise create a normal merge preserving both
+  histories. Use explicit `git pull --no-rebase` or fetch followed by merge so
+  local pull configuration cannot select rebase. For push-only requests, allow
+  only fast-forward integration; report a required merge commit as blocked by
+  that command's no-new-commits contract. Do not reset away either side, choose
+  wholesale ours/theirs, auto-stash unrelated work, or switch branches.
+  Stop on conflicts, obstructing local changes, failed fetch or uncertain target.
+- Require `git merge-base --is-ancestor <fetched-tip> <proposed-tip>` to succeed
+  before a normal push. A rejection never authorizes force or disabling
+  protections: inspect fresh remote state and repeat safe integration only if
+  the rejection was caused by incoming commits. Report other blockers.
+  Repair published mistakes through new commits or `revert` in the task scope.
+- Inspect effective host settings before claiming protection. Recommend blocking
+  force pushes, deletion and administrator bypass. Changing host settings requires
+  an explicit request for that repository; agent instructions do not enforce them.
+
 ## Finish Workflow
 
 Before any `gi коммит`, `gi пуш`, `gi коммит пуш`, or `gi только пуш` action:
@@ -172,7 +198,9 @@ After the last commit or push and before the success response:
   upstream;
 - distinguish pre-existing unrelated dirt from new task-scoped residue; never
   claim a clean worktree merely because local and remote HEAD match;
-- report each remaining changed path with its exclusion reason or blocker;
+- report remaining changes grouped by directory and exclusion reason, with file
+  counts; identify individual paths for specific blockers or on request, while
+  keeping the full path inventory internally;
   any eligible selected remainder makes the finish incomplete. For an expected
   ignored file, explain the matching rule with `git check-ignore`; do not
   force-add ignored files because the user requested all changes;

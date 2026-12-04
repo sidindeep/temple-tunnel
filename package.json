@@ -1,6 +1,6 @@
 {
   "name": "temple-tunnel",
-  "version": "0.14.10",
+  "version": "0.15.3",
   "description": "Windows VLESS client with simple per-app tunneling",
   "main": "src/main.js",
   "author": "Local build",
@@ -8,8 +8,9 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
-    "pack": "electron-builder --dir",
-    "dist": "electron-builder --win nsis",
+    "pack": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-service.ps1 && electron-builder --dir",
+    "dist": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-service.ps1 && electron-builder --win nsis",
+    "build:service": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-service.ps1",
     "build:guard": ".\\tools\\build-network-guard.cmd",
     "build:core-host": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-core-host.ps1"
   },
@@ -27,6 +28,14 @@
       "package.json"
     ],
     "extraResources": [
+      {
+        "from": "build/icon.ico",
+        "to": "tray.ico"
+      },
+      {
+        "from": "artifacts/service/temple-service.exe",
+        "to": "bin/temple-service.exe"
+      },
       {
         "from": "vendor/core-host",
         "to": "bin",
@@ -60,11 +69,12 @@
     "win": {
       "icon": "build/icon.ico",
       "target": "nsis",
-      "requestedExecutionLevel": "requireAdministrator"
+      "requestedExecutionLevel": "asInvoker"
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Temple Tunnel",

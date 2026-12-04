@@ -4,9 +4,23 @@ let subscriptionRequestInFlight = false;
 let subscriptionRefreshInFlight = false;
 let pingRequestInFlight = false;
 let powerStopInFlight = false;
+let serviceStartInFlight = false;
 let lastLogText = '';
 let routingDirty = false;
 const renderSignatures = { applications: '', servers: '', subscriptions: '' };
+
+const countryAliases = { UK: 'gb', USA: 'us' };
+const countryNames = new Map();
+for (const locale of ['en', 'ru']) {
+  const names = new Intl.DisplayNames(locale, { type: 'region', fallback: 'none' });
+  for (const first of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    for (const second of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+      const code = first + second;
+      const name = names.of(code);
+      if (name) countryNames.set(name.toLowerCase(), countryAliases[code] || code.toLowerCase());
+    }
+  }
+}
 
 const elements = {
   nav: [...document.querySelectorAll('.nav')],
@@ -193,12 +207,57 @@ function latencyView(server) {
   return { label: 'Не удалось измерить', className: 'server-latency unavailable' };
 }
 
+function countryFlagCode(name) {
+  const emoji = name.match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)?.[0];
+  if (emoji) {
+    const code = Array.from(emoji, letter => String.fromCharCode(letter.codePointAt(0) - 0x1F1E6 + 65)).join('');
+    return countryAliases[code] || code.toLowerCase();
+  }
+
+  const prefix = name.trimStart();
+  const code = prefix.match(/^\[?([A-Z]{2,3})(?![\p{L}\p{N}])/u)?.[1];
+  if (code) {
+    const country = countryAliases[code] || (code.length === 2 ? code.toLowerCase() : '');
+    if (country) return country;
+  }
+
+  const words = prefix.match(/^[\p{L}-]+(?: +[\p{L}-]+)*/u)?.[0].toLowerCase().split(/ +/) || [];
+  while (words.length) {
+    const country = countryNames.get(words.join(' '));
+    if (country) return country;
+    words.pop();
+  }
+  return '';
+}
+
+function renderServerIcon(icon, server) {
+  const fallback = server ? (server.security === 'reality' ? 'R' : 'V') : '◌';
+  const code = server ? countryFlagCode(server.name) : '';
+  const key = `${code}:${fallback}`;
+  if (icon.dataset.iconKey === key) return;
+  icon.dataset.iconKey = key;
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = fallback;
+  if (!code) return;
+
+  const flag = document.createElement('img');
+  flag.className = 'country-flag';
+  flag.alt = '';
+  flag.addEventListener('error', () => {
+    if (flag.parentNode === icon) icon.textContent = fallback;
+  });
+  flag.src = `flags/${code}.svg`;
+  icon.replaceChildren(flag);
+}
+
 function renderServers(servers, selectedId, list = elements.serverList) {
   list.replaceChildren();
   for (const server of servers) {
     const row = textNode('button', `server-row${server.id === selectedId ? ' selected' : ''}${server.supported ? '' : ' unsupported'}`, '');
     row.type = 'button';
-    row.append(textNode('div', 'server-dot', server.security === 'reality' ? 'R' : 'V'));
+    const icon = textNode('div', 'server-dot', '');
+    renderServerIcon(icon, server);
+    row.append(icon);
     const copy = textNode('div', 'server-copy', '');
     copy.append(textNode('strong', '', server.name));
     const details = `${server.transport.toUpperCase()} · ${server.security.toUpperCase()} · ${server.host}:${server.port}`;
@@ -232,7 +291,8 @@ function renderHomeServers() {
   document.getElementById('homeServerCount').textContent = `${servers.length} / ${currentState.servers.length}`;
   const empty = document.getElementById('homeEmptyServers');
   empty.hidden = servers.length > 0;
-  empty.textContent = currentState.servers.length ? 'Серверы не найдены. Измените запрос.' : 'Добавьте подписку — здесь появятся серверы.';
+  empty.textContent = currentState.serviceAvailable === false ? 'Список серверов будет доступен после восстановления связи со службой.'
+    : currentState.servers.length ? 'Серверы не найдены. Измените запрос.' : 'Добавьте подписку — здесь появятся серверы.';
 }
 
 function renderSubscriptions(subscriptions, activeId) {
@@ -341,7 +401,8 @@ function renderStatus(state) {
     connected: 'Подключено',
     reconnecting: 'Ожидаем подключения…',
     disconnecting: 'Отключение…',
-    error: 'Ошибка'
+    error: 'Ошибка',
+    unavailable: 'Служба недоступна'
   };
   const connectionActive = ['connecting', 'connected', 'reconnecting'].includes(state.status);
   const selectedServer = state.servers.find((server) => server.id === state.selectedServerId && server.supported);
@@ -352,20 +413,25 @@ function renderStatus(state) {
     connected: 'Отключить VPN',
     reconnecting: 'Остановить переподключение'
   };
-  const powerLabel = powerLabels[state.status]
+  const powerLabel = state.serviceAvailable === false ? (state.serviceState === 'stopped'
+    ? 'Запустите службу кнопкой ниже.' : 'Состояние VPN станет доступно после восстановления связи со службой.') : powerLabels[state.status]
     || (missingSelectedApps ? 'Сначала выберите приложение' : !selectedServer ? 'Сначала выберите сервер' : 'Подключить VPN');
   elements.statusBadge.className = `status-badge ${state.status === 'connected' ? 'online' : state.status}`;
   elements.statusBadge.querySelector('span').textContent = labels[state.status] || state.status;
   for (const button of [elements.powerButton]) {
     button.classList.toggle('on', state.status === 'connected');
     button.classList.toggle('busy', ['connecting','reconnecting','disconnecting'].includes(state.status));
-    button.disabled = powerStopInFlight || cannotConnect;
+    button.disabled = state.serviceAvailable === false || powerStopInFlight || cannotConnect;
     button.title = powerLabel;
     button.setAttribute('aria-label', powerLabel);
     button.setAttribute('aria-pressed', String(state.status === 'connected'));
   }
   document.getElementById('homeConnectionStatus').textContent = labels[state.status] || state.status;
   document.getElementById('homeConnectionHint').textContent = powerLabel;
+  const serviceButton = document.getElementById('serviceStartButton');
+  serviceButton.hidden = state.serviceAvailable !== false || state.serviceState !== 'stopped';
+  serviceButton.disabled = serviceStartInFlight;
+  serviceButton.textContent = serviceStartInFlight ? 'Ожидаем запуска службы…' : 'Запустить службу';
 }
 
 function render(state) {
@@ -443,14 +509,15 @@ function render(state) {
   }
 
   const selected = state.servers.find((server) => server.id === state.selectedServerId);
-  elements.serverFlag.textContent = selected ? (selected.security === 'reality' ? 'R' : 'V') : '◌';
+  renderServerIcon(elements.serverFlag, selected);
   elements.selectedServerName.textContent = selected?.name || 'Сервер не выбран';
   elements.selectedServerDetails.textContent = selected
     ? `${selected.transport.toUpperCase()} · ${selected.security.toUpperCase()}`
     : 'Добавьте VLESS-подписку';
   const activeSubscription = (state.subscriptions || []).find((item) => item.id === state.activeSubscriptionId);
-  document.getElementById('homeSubscriptionName').textContent = activeSubscription?.name || 'Подписка не выбрана';
-  document.getElementById('homeServerFlag').textContent = elements.serverFlag.textContent;
+  document.getElementById('homeSubscriptionName').textContent = activeSubscription?.name
+    || (state.serviceAvailable === false ? 'Нет связи со службой' : 'Подписка не выбрана');
+  renderServerIcon(document.getElementById('homeServerFlag'), selected);
   document.getElementById('homeServerName').textContent = elements.selectedServerName.textContent;
   document.getElementById('homeServerDetails').textContent = elements.selectedServerDetails.textContent;
   elements.subscriptionStatus.textContent = state.subscriptionConfigured
@@ -550,6 +617,14 @@ elements.refreshSubscriptionButton.addEventListener('click', async () => {
     updateSubscriptionControls();
   }
 });
+document.getElementById('serviceStartButton').addEventListener('click', async () => {
+  if (serviceStartInFlight) return;
+  serviceStartInFlight = true; if (currentState) renderStatus(currentState);
+  try { render(await window.temple.startService()); }
+  catch (error) { elements.errorBanner.hidden = false; elements.errorBanner.textContent = error.message; }
+  finally { serviceStartInFlight = false; if (currentState) renderStatus(currentState); }
+});
+
 elements.powerButton.addEventListener('click', async () => {
   const shouldStop = ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(currentState.status);
   if (!shouldStop) {

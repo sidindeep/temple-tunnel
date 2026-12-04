@@ -20,8 +20,18 @@ class Element {
       remove: name => this.classList.toggle(name, false)
     };
   }
-  append(...children) { this.children.push(...children); }
-  replaceChildren(...children) { this.children = children; }
+  get textContent() { return this.text + this.children.map(child => child.textContent).join(''); }
+  set textContent(value) { this.replaceChildren(); this.text = value; }
+  append(...children) {
+    for (const child of children) child.parentNode = this;
+    this.children.push(...children);
+  }
+  replaceChildren(...children) {
+    for (const child of this.children) child.parentNode = null;
+    this.children = [];
+    this.text = '';
+    this.append(...children);
+  }
   setAttribute(name, value) { this.attributes[name] = value; }
   getAttribute(name) { return this.attributes[name]; }
   focus() { this.focused = true; }
@@ -35,8 +45,10 @@ async function fixture() {
   const html = fs.readFileSync(path.join(__dirname, '../src/renderer/index.html'), 'utf8');
   const nodes = new Map([...html.matchAll(/id="([^"]+)"/g)].map(match => [match[1], new Element()]));
   const nav = [...html.matchAll(/class="nav[^"]*" data-page="([^"]+)"><span>(.*?)<\/span>(.*?)<\/button>/g)].map(match => {
-    const node = new Element(); node.dataset.page = match[1]; node.textContent = match[2] + match[3];
-    const icon = new Element(); icon.textContent = match[2]; node.append(icon); return node;
+    const node = new Element(); node.dataset.page = match[1];
+    const icon = new Element(); icon.textContent = match[2];
+    const label = new Element(); label.textContent = match[3];
+    node.append(icon, label); return node;
   });
   const modes = ['full', 'selected', 'bypass'].map(mode => {
     const node = new Element(); node.dataset.mode = mode; return node;
@@ -60,6 +72,7 @@ async function fixture() {
   };
   const temple = {
     getState: async () => state,
+    startService: async () => { calls.push('start-service'); state = { ...state, serviceAvailable:true, status:'disconnected' }; return state; },
     onStateChanged: fn => { changed = fn; },
     updateSettings: async patch => { calls.push(patch); state = { ...state, ...patch }; return state; },
     toggleTunnel: async () => { calls.push('power'); return state; },
@@ -90,6 +103,26 @@ async function fixture() {
   return { nodes, nav, calls, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
 
+test('service loss displays unknown VPN state and blocks reconnect until a fresh snapshot', async () => {
+  const { nodes, update } = await fixture();
+  update({ status: 'unavailable', serviceAvailable: false, warning: 'Состояние VPN неизвестно.' });
+  assert.equal(nodes.get('homeConnectionStatus').textContent, 'Служба недоступна');
+  assert.equal(nodes.get('homePowerButton').disabled, true);
+  update({ status: 'connected', serviceAvailable: true, warning: '' });
+  assert.equal(nodes.get('homeConnectionStatus').textContent, 'Подключено');
+  assert.equal(nodes.get('homePowerButton').disabled, false);
+});
+
+test('stopped service offers its own start action without sending a VPN toggle', async () => {
+  const { nodes, update, calls } = await fixture();
+  update({ status:'unavailable', serviceAvailable:false, serviceState:'stopped' });
+  assert.equal(nodes.get('serviceStartButton').hidden, false);
+  assert.equal(nodes.get('homeConnectionHint').textContent, 'Запустите службу кнопкой ниже.');
+  await nodes.get('serviceStartButton').click();
+  assert.deepEqual(calls, ['start-service']);
+  assert.equal(nodes.get('serviceStartButton').hidden, true);
+});
+
 test('navigation moves management to its own page and home search preserves selection', async () => {
   const { nodes, nav, calls } = await fixture();
   assert.equal(nodes.get('appVersion').textContent, 'Версия 9.8.7');
@@ -110,6 +143,34 @@ test('navigation moves management to its own page and home search preserves sele
   search.value = 'absent'; search.listeners.input();
   assert.equal(nodes.get('homeEmptyServers').hidden, false);
   assert.match(nodes.get('homeEmptyServers').textContent, /не найдены/);
+});
+
+test('country flags use bundled assets in the list and both selected server summaries', async () => {
+  const { nodes, update } = await fixture();
+  const servers = ['GB Осн. · VLESS', 'NL Осн. 2 · HY2', '🇫🇮 Backup', 'Великобритания · VLESS', 'Custom node', 'ZZ Test']
+    .map((name, index) => ({ id: String(index), name, transport: 'tcp', security: 'reality', supported: true }));
+  update({ servers, selectedServerId: '0' });
+  const icons = nodes.get('homeServerList').children.map(row => row.children[0]);
+  const paths = ['gb', 'nl', 'fi', 'gb'].map(code => `flags/${code}.svg`);
+  assert.deepEqual(icons.slice(0, 4).map(icon => icon.children[0].src), paths);
+  for (const asset of paths) assert.ok(fs.existsSync(path.join(__dirname, '../src/renderer', asset)));
+  assert.equal(icons[4].textContent, 'R');
+  const missingFlag = icons[5].children[0];
+  missingFlag.listeners.error();
+  assert.equal(icons[5].textContent, 'R');
+  assert.equal(icons[5].children.length, 0);
+
+  for (const id of ['homeServerFlag', 'serverFlag']) {
+    assert.equal(nodes.get(id).children[0].src, 'flags/gb.svg');
+  }
+  const staleFlag = nodes.get('homeServerFlag').children[0];
+  await nodes.get('homeServerList').children[1].click();
+  staleFlag.listeners.error();
+  for (const id of ['homeServerFlag', 'serverFlag']) {
+    assert.equal(nodes.get(id).children[0].src, 'flags/nl.svg');
+  }
+  update({ servers: [], selectedServerId: '' });
+  assert.equal(nodes.get('homeServerFlag').textContent, '◌');
 });
 
 test('storage recovery action appears only for an unreadable store with a backup', async () => {

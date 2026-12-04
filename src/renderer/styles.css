@@ -130,6 +130,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .server-row.unsupported { cursor: not-allowed; opacity: .48; }
 .server-row.unsupported:hover { background: transparent; }
 .server-dot { border-radius: 50%; width: 28px; height: 28px; font-size: 10px; }
+.country-flag { display: block; width: 100%; height: 100%; border-radius: 50%; }
 .server-latency { flex: 0 0 82px; text-align: right; font-size: 11px; font-variant-numeric: tabular-nums; }
 .server-latency.fast { color: #7de58a; }
 .server-latency.medium { color: #f1c56b; }
@@ -143,7 +144,7 @@ select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 
 .connection-card { flex-shrink: 0; margin-top: 16px; border: 1px solid var(--border); background: var(--panel); border-radius: 15px; padding: 15px 18px; display: grid; grid-template-columns: minmax(250px, 1fr) auto; align-items: center; gap: 12px 18px; }
 .connection-summary { display: flex; align-items: center; gap: 12px; min-width: 0; }
-.server-flag { width: 42px; height: 42px; border-radius: 12px; display: grid; place-items: center; background: #272d35; color: var(--accent); }
+.server-flag { width: 42px; height: 42px; flex-shrink: 0; border-radius: 50%; display: grid; place-items: center; background: #272d35; color: var(--accent); }
 .connection-summary strong, .connection-summary span { display: block; }
 .connection-summary span { color: var(--muted); font-size: 11px; margin-top: 4px; }
 .power { width: 82px; height: 44px; padding: 4px; border-radius: 24px; border: 0; background: #666d77; cursor: pointer; transition: .22s; }

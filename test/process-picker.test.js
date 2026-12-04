@@ -67,7 +67,7 @@ test('failed choice keeps the picker open and shows the error', async () => {
 });
 
 test('process picker opens a modal Electron window with its own page', async () => {
-  const source = fs.readFileSync(path.join(__dirname, '../src/main.js'), 'utf8');
+  const source = fs.readFileSync(path.join(__dirname, '../src/gui.js'), 'utf8');
   const code = source.slice(source.indexOf('async function openProcessPicker()'), source.indexOf("app.on('second-instance'"));
   const windows = [];
   const parent = {};

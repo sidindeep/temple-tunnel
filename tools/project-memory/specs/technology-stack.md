@@ -1,15 +1,17 @@
 # Technology Stack
 
-Last reviewed: 2026-09-16, during GI bootstrap.
+Last reviewed: 2026-10-16, GUI/service separation (0.15.0).
 Evidence: package.json, README.md and the src/ directory listing.
 
 | Layer | Technology | Evidence |
 | --- | --- | --- |
 | Desktop runtime | Electron ^44.1.1; JavaScript; Windows | package.json |
 | Application entry | src/main.js | package.json main |
+| Windows service | C# / .NET Framework; ServiceBase, named pipes, Job Object | src/service/WindowsService.cs |
+| Service runtime | Bundled Electron in Node mode, no Chromium; JS VPN runtime | src/service-entry.js, src/runtime.js |
 | UI | Electron renderer and preload bridge | src/renderer/, src/preload.js |
 | VPN | sing-box and Xray-core; VLESS and Hysteria 2 | README.md |
-| Storage | Electron safeStorage / Windows DPAPI; encrypted profiles and logs | README.md |
+| Storage | DPAPI under service identity; safeStorage for legacy import in GUI | docs/windows-service.md |
 | QR import | jsqr 1.4.0 | package.json |
 | Development QR tooling | qrcode 1.5.4 | package.json |
 | Packages | pnpm and pnpm-lock.yaml | README.md, lockfile presence |

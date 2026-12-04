@@ -44,7 +44,7 @@ test('startup keeps unreadable encrypted settings and offers a valid backup', ()
   const original = '{"subscriptionsEncrypted":"Y29ycnVwdA=="}';
   await fs.writeFile(file, original);
   await fs.writeFile(`${file}.bak`, '{}');
-  const source = await fs.readFile(path.join(__dirname, '../src/main.js'), 'utf8');
+  const source = await fs.readFile(path.join(__dirname, '../src/runtime.js'), 'utf8');
   const code = source.slice(source.indexOf('function dataFile()'), source.indexOf('function activeSubscription()'));
   const context = vm.createContext({
     app: { getPath: () => path.dirname(file) }, path, crypto, process, Buffer,

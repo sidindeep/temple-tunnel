@@ -61,3 +61,24 @@
   migrations, run or offer the smallest documented node rebuild that satisfies
   the migration. Do not mark RAG rebuild state current until the rebuild and
   readback/status checks succeed.
+
+## Storage And Shared Product Settings Status
+
+- After each change to storage structure or shared product settings, update
+  the project's designated status record in the same task. Keep routine
+  operational records and personal user preferences outside this record.
+  - For structure changes, identify affected model elements and constraints,
+    the change identifier, and the resulting structure version.
+  - For settings changes, record additions, modifications, deactivations, and
+    affected dependencies. Record the before and after settings revisions
+    separately from the structure version. If settings have no revision,
+    record a package or operation identifier and its evidence source.
+  - Keep a separate dated entry for each affected environment or storage
+    instance. Confirm the target identity without exposing secrets. Record
+    the status and evidence source. Distinguish prepared, verified on a copy,
+    applied, and verified after application.
+  - Verify applied changes by reading the target again in read-only mode.
+    Check the applicable structure version, settings revision, and affected
+    contents. Link the change artifact and evidence of application or
+    verification. If verification is unavailable, state what remains
+    unconfirmed and preserve the last confirmed state and its date.

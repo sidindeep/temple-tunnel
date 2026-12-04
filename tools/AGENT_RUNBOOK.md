@@ -7,10 +7,11 @@ Run commands from the project root. Sources: README.md and package.json.
 | Purpose | PowerShell command |
 | --- | --- |
 | Install dependencies | `pnpm install --frozen-lockfile` |
-| Run desktop client | `pnpm start` |
+| Run GUI (requires installed service) | `pnpm start` |
 | Tests | `node --test` |
-| Unpacked application | `pnpm pack` |
-| Windows NSIS installer | `pnpm dist` |
+| Unpacked application, including service | `pnpm run pack` |
+| Windows NSIS installer, including service | `pnpm run dist` |
+| Build native service host | `pnpm run build:service` |
 | Build network guard | `pnpm run build:guard` |
 
 Windows build output: `artifacts/windows/`. Android APKs are built under
@@ -22,19 +23,25 @@ Diagnostic output belongs in `diagnostics/`. The source packaging assets are in 
 Start the client only for an explicitly requested runtime check. Verify that its
 window opens and displays connection controls. Connecting creates a system TUN
 and changes routing; perform a VPN connection check only within the requested scope.
-TUN requires administrator rights and the bundled VPN cores.
+TUN requires the installed SYSTEM service and bundled VPN cores. GUI is
+asInvoker. Closing GUI leaves VPN running; disconnect through its VPN control.
+Service installation is a separate system operation; ordinary tests do not
+install it or use real personal settings. See [service runbook](../docs/windows-service.md).
 These runtime checks were not performed during instruction bootstrap.
 
 ## Logs and private data
 
 Use the application's Journal -> Export log action for sanitized text.
-Encrypted logs are under `%APPDATA%\temple-tunnel\logs`; do not read user data
+Since 0.15.0 encrypted service logs are under `%ProgramData%\TempleTunnel\service\logs`;
+older client logs remain under `%APPDATA%\temple-tunnel\logs`. Do not read user data
 outside the project without explicit authorization. Never copy subscription URLs,
 VLESS keys, decrypted profiles, or raw core output into project memory.
 
 ## Project map
 
-- `src/main.js`: Electron application entry point.
+- `src/main.js`, `src/gui.js`: Electron GUI entry point.
+- `src/runtime.js`: service-owned VPN and subscription runtime.
+- `src/service/WindowsService.cs`: SCM, authenticated local transport and process lifetime.
 - `src/preload.js`, `src/renderer/`: desktop UI bridge and renderer.
 - `src/singbox.js`, `src/xray.js`: VPN core integrations.
 - `test/`: tests; `tools/`: development helpers.

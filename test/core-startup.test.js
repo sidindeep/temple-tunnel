@@ -2,7 +2,7 @@ const test=require('node:test'),assert=require('node:assert/strict'),vm=require(
 const {EventEmitter}=require('node:events');
 const {connectionError,classifyConnectionError,connectionErrorMessages}=require('../src/connection-errors');
 const {coreDiagnostic,isLocalCoreFailure}=require('../src/file-log');
-const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
 function verificationFixture(status, freshAuth = false) {
  const child={exitCode:null,authErrorCount:4};
  const context=vm.createContext({Date,setTimeout,connectionError,connectionErrorMessages,
