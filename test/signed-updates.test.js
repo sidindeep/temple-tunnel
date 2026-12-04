@@ -139,37 +139,35 @@ test('Preview uses its own manifest and version tag and rejects signed packages 
   assert.equal((await reopened.previous('app')).id, baseline.id);
 });
 
-test('Preview application launch delegates to Windows only after readiness and records or clears the pending release', async () => {
-  const source = await fs.readFile(path.join(__dirname, '../src/main.js'), 'utf8');
-  const begin = source.indexOf('async function launchSignedInstaller(');
-  const end = source.indexOf('\nlet fileLog;', begin);
+test('Service application launch delegates to Windows only after readiness and records or clears the pending release', async () => {
+  const source = await fs.readFile(path.join(__dirname, '../src/gui.js'), 'utf8');
+  const begin = source.indexOf('async function installGeneration(');
+  const end = source.indexOf('\nasync function sendCoreUpdate(', begin);
   const events = [];
   let blocked = true;
   let rejected = false;
   const generation = { id: 'preview', directory: 'verified', manifest: { version: '0.15.0', expiresAt: online.expiresAt } };
   const context = {
-    installedService: { productName: 'Temple Tunnel Service Preview' }, path,
-    require: () => ({ version: '0.14.16' }),
+    path,
     validateReleaseExpiry: require('../src/signed-updates').validateReleaseExpiry,
-    signedUpdates: {
+    updates: {
       async readGeneration() { events.push('verify'); return generation; },
       async recordPreviewInstall() { events.push('record'); },
       async clearPreviewInstall() { events.push('clear'); }
     },
-    serviceSession: { async withIdleServiceForUpdate(action) {
+    client: { async request() {
       events.push('readiness');
-      if (blocked) throw new Error('active');
-      return action();
+      return { status: blocked ? 'connected' : 'disconnected', killSwitch: 'off', guardKnown: true, guardActive: false };
     } },
     shell: { async openPath(file) {
       assert.equal(file, path.join('verified', 'setup.exe'));
       events.push('windows');
       return rejected ? 'canceled by Windows' : '';
     } },
-    app: { quit() { events.push('quit'); } }
+    app: { getVersion: () => '0.14.16', quit() { events.push('quit'); } }
   };
-  const launch = vm.runInNewContext(source.slice(begin, end) + '\nlaunchSignedInstaller', context);
-  await assert.rejects(launch(generation, '0.15.0'), /active/);
+  const launch = vm.runInNewContext(source.slice(begin, end) + '\ninstallGeneration', context);
+  await assert.rejects(launch(generation, '0.15.0'), /отключите VPN/);
   assert.deepEqual(events.splice(0), ['verify', 'readiness']);
   blocked = false;
   rejected = true;

@@ -14,7 +14,7 @@ const { setTimeout: delay } = require('node:timers/promises');
 
 async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyDelay = 0, switchError, switchDelay = 0, allOffline = false, xhttp = false, reserveDelay = 0, hysteria = false, realityXray = false, ipv6Disabled = false } = {}) {
   const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'temple-lifecycle-'));
-  const sourcePath = path.join(__dirname, '../src/main.js');
+  const sourcePath = path.join(__dirname, '../src/runtime.js');
   const realRequire = createRequire(sourcePath);
   const seen = { notices: [], probes: [], switches: [], logs: [], tunStarts: 0, tunNames:[], saves: 0, verified: 0, online: true, reserveChecks:0, healthChecks:0,
     interfaces: {Ethernet:[{family:'IPv4',internal:false,address:'192.0.2.10',mac:'02:00:00:00:00:01'}]} };
@@ -32,8 +32,8 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
       if(name==='./windows-ipv6')return {detectWindowsIPv6:async()=>({disabled:ipv6Disabled,status:'read',components:ipv6Disabled?4294967295:0})};
       if(name==='./windows-dns')return {detectWindowsDirectDns:async()=>({server:'192.0.2.53',source:'windows-interface',interfaceName:'Ethernet'})};
       if(name==='./connection-notices')return {createConnectionNotices:()=>realRequire(name).createConnectionNotices((title,body)=>seen.notices.push({title,body}))};
-      if(name==='electron')return {clipboard:{readText:async()=>seen.clipboardText},net:{isOnline:()=>seen.online},dialog:{showMessageBox:async()=>({response:0})},app:{getVersion:()=>realRequire('../package.json').version,disableHardwareAcceleration(){},requestSingleInstanceLock:()=>true,
-        on(name,handler){handlers[`app:${name}`]=handler;},quit(){seen.quits=(seen.quits||0)+1;},whenReady:()=>({then(){}})},
+      if(name==='./service-platform')return {events:{emit(){}},powerMonitor:new EventEmitter(),app:{isOnline:()=>seen.online,getVersion:()=>realRequire('../package.json').version,
+        on(name,handler){handlers['app:'+name]=handler;},quit(){seen.quits=(seen.quits||0)+1;},whenReady:()=>({then(){}})},
         ipcMain:{handle:(name,handler)=>{handlers[name]=handler;}}};
       if(name==='./tunnel-pool')return {...realRequire(name),closeOldOutboundConnections:async()=>({closed:0,missed:0}),selectOutbound:async(_pool,id,signal)=>{
         seen.switches.push(id);if(switchDelay)await delay(switchDelay,undefined,{signal});if(switchError)throw switchError;
@@ -97,81 +97,10 @@ async function harness({ strategy = 'auto', probeDelay = 5, verifyError, verifyD
       recovery:automaticRecoveryActive,history:selectionHistory(),running:Boolean(coreProcess)});
   `);
   const source=fs.readFileSync(sourcePath,'utf8');
-  vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('subscription:paste'"), source.indexOf("  ipcMain.handle('subscription:import-file'")),context);
-  vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('update:check'"), source.indexOf("  ipcMain.handle('update:install'")),context);
   vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('recovery:cancel'"), source.indexOf("  ipcMain.handle('apps:add'")),context);
-  vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('google-region:cancel'"), source.indexOf("  ipcMain.handle('speed:cancel'")),context);
   vm.runInContext(source.slice(source.indexOf("  ipcMain.handle('settings:update'"), source.indexOf("  ipcMain.handle('tunnel:toggle'")),context);
   return {context,seen,handlers,async dispose(){await context.stop({immediate:true});await fsp.rm(directory,{recursive:true,force:true});}};
 }
-
-test('clipboard import waits for Electron 44 and validates the plain text before returning it', async t => {
-  const h = await harness();
-  t.after(() => h.dispose());
-  const sender = h.context.runTunnelTest('mainWindow = { webContents: {} }; mainWindow.webContents');
-  const paste = h.handlers['subscription:paste'];
-  h.seen.clipboardText = '  https://example.com/sub  ';
-  assert.equal(await paste({ sender: {} }), null);
-  const result = await paste({ sender });
-  assert.equal(result.source, 'https://example.com/sub');
-  assert.match(result.report, /HTTPS-подписка/);
-  h.seen.clipboardText = '';
-  await assert.rejects(paste({ sender }), /В буфере обмена нет текста/);
-});
-
-test('online update downloads and launches only after affirmative confirmation', async t => {
-  const h = await harness();
-  t.after(() => h.dispose());
-  h.seen.updateEvents = [];
-  const sender = h.context.runTunnelTest(`
-    mainWindow = { webContents: { send() { seen.updateEvents.push('progress'); } } };
-    signedUpdates = {
-      checkOnline: async () => { seen.updateEvents.push('manifest'); return { status: 'available', version: '0.15.0', size: 1048576 }; },
-      stageOnline: async () => { seen.updateEvents.push('download'); return { id: 'release' }; }
-    };
-    confirmApplicationUpdate = async () => { seen.updateEvents.push('confirm'); return seen.confirmUpdate; };
-    launchSignedInstaller = async (generation, version) => {
-      seen.updateEvents.push(['install', generation.id, version].join(':'));
-      return 'installer';
-    };
-    mainWindow.webContents
-  `);
-  const check = h.handlers['update:check'];
-  assert.equal(await check({ sender: {} }), null);
-  assert.equal(await check({ sender }), 'Отменено.');
-  assert.deepEqual(h.seen.updateEvents, ['manifest', 'confirm']);
-  h.seen.confirmUpdate = true;
-  assert.equal(await check({ sender }), 'installer');
-  assert.deepEqual(h.seen.updateEvents.slice(2), ['manifest', 'confirm', 'progress', 'download', 'install:release:0.15.0']);
-});
-
-test('Google queue continues past one CAPTCHA and a tunnel timeout, then pauses on HTTP 429', async t => {
-  const h = await harness(); t.after(() => h.dispose());
-  h.seen.googleResults = [
-    { status: 'ok', measurement: { status: 'challenge' } },
-    { status: 'timeout' },
-    { status: 'ok', measurement: { status: 'rate-limited' } }
-  ];
-  const event = { sender: { isDestroyed: () => false, send() {} } };
-  const result = await h.handlers['google-region:start'](event, ['a', 'b', 'c']);
-  assert.equal(result.status, 'rate-limited');
-  assert.equal(result.reason, 'rate-limited');
-  assert.deepEqual(Array.from(result.results, entry => entry.status), ['challenge', 'tunnel-timeout', 'rate-limited']);
-  assert.deepEqual(h.seen.probes, ['a', 'b', 'c']);
-  const retry = await h.handlers['google-region:start'](event, ['b']);
-  assert.equal(retry.retryAt, result.retryAt);
-  assert.equal(h.seen.probes.length, 3);
-});
-
-test('Google queue pauses after three consecutive CAPTCHAs', async t => {
-  const h = await harness(); t.after(() => h.dispose());
-  h.seen.googleResults = Array.from({ length: 3 }, () => ({ status: 'ok', measurement: { status: 'challenge' } }));
-  const event = { sender: { isDestroyed: () => false, send() {} } };
-  const result = await h.handlers['google-region:start'](event, ['a', 'b', 'c']);
-  assert.equal(result.status, 'rate-limited');
-  assert.equal(result.reason, 'challenge');
-  assert.equal(result.results.length, 3);
-});
 
 test('Windows with DisabledComponents FFFFFFFF connects using an IPv4 TUN', async t => {
  const h=await harness({ipv6Disabled:true});t.after(()=>h.dispose());
@@ -400,9 +329,10 @@ test('stopping a retained tunnel cancels recovery and subsequent health checks',
  }finally{await h.dispose();}
 });
 
-test('manual core exit reports VPN stopped before cleanup clears notices',async()=>{
+test('manual core exit reports VPN stopped when core recovery is disabled',async()=>{
  const h=await harness({hysteria:true,strategy:'manual'});
  try{
+  h.context.runTunnelTest('host.recoverLocalCore = false');
   await h.context.start();
   h.context.runTunnelTest("coreProcess.exitCode=1;coreProcess.emit('exit',1)");
   await delay(30);
@@ -642,7 +572,7 @@ test('manual stop during subscription selection prevents the late restart',async
   const h=await harness();
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function selectSubscription('),source.indexOf('async function refreshSubscription(')), h.context);
     h.context.runTunnelTest(`subscriptions=()=>[{id:'sub',servers:profiles},{id:'other',servers:profiles}];
       saveState=()=>new Promise(resolve=>{globalThis.releaseSave=resolve;});`);
@@ -661,7 +591,7 @@ test('deleting the final subscription clears session protection',async()=>{
   const h=await harness();fakeGuard(h,'session');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
@@ -673,7 +603,7 @@ test('deleting the final subscription retains permanent protection',async()=>{
   const h=await harness();fakeGuard(h,'always');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
     await h.context.deleteSubscription('sub');
     assert.equal(h.context.snapshot().status,'disconnected');
@@ -685,7 +615,7 @@ test('failed session cleanup is reported after deleting the final subscription',
   const h=await harness();fakeGuard(h,'session');
   try {
     await h.context.start();
-    const source=fs.readFileSync(require.resolve('../src/main'),'utf8');
+    const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
     vm.runInContext(source.slice(source.indexOf('async function deleteSubscription('),source.indexOf('async function selectSubscription(')), h.context);
     h.context.runTunnelTest('networkGuard.clear=async()=>{throw Error("Firewall cleanup failed");}');
     await assert.rejects(h.context.deleteSubscription('sub'),/Firewall cleanup failed/);

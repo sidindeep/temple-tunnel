@@ -76,6 +76,11 @@ async function fixture(overrides = {}) {
     },
     setTunnelEnabled: async () => { calls.push('power'); return state; },
     pingServers: async () => { calls.push('ping'); return state; },
+    startService: async () => {
+      calls.push('start-service');
+      state = { ...state, serviceAvailable: true, canStartService: false, serviceState: 'running', status: 'disconnected' };
+      return state;
+    },
     openProcessPicker: async () => { calls.push('process-picker'); },
     addDirectRoute: async domain => {
       calls.push({ addDirectRoute: domain });
@@ -503,4 +508,24 @@ test('journal highlights VPN downtime on the plot independently of connection fa
   assert.equal(nodes.get('journalActivityTotal').textContent, '0');
   assert.equal(nodes.get('journalOutageDuration').textContent, '1 мин 30 с');
   assert.equal(nodes.get('journalOutageOverlay').children.length, 1);
+});
+
+test('service loss displays unknown VPN state and blocks reconnect until a fresh snapshot', async () => {
+  const { nodes, update } = await fixture();
+  update({ status: 'unavailable', serviceAvailable: false, warning: 'Состояние VPN неизвестно.' });
+  assert.equal(nodes.get('homeConnectionStatus').textContent, 'Служба недоступна');
+  assert.equal(nodes.get('homePowerButton').disabled, true);
+  update({ status: 'connected', serviceAvailable: true, warning: '' });
+  assert.equal(nodes.get('homeConnectionStatus').textContent, 'Подключено');
+  assert.equal(nodes.get('homePowerButton').disabled, false);
+});
+
+test('stopped service offers its own start action without sending a VPN toggle', async () => {
+  const { nodes, update, calls } = await fixture();
+  update({ status:'unavailable', serviceAvailable:false, serviceState:'stopped' });
+  assert.equal(nodes.get('serviceStartButton').hidden, false);
+  assert.equal(nodes.get('homeConnectionHint').textContent, 'Запустите службу кнопкой ниже.');
+  await nodes.get('serviceStartButton').click();
+  assert.deepEqual(calls, ['start-service']);
+  assert.equal(nodes.get('serviceStartButton').hidden, true);
 });

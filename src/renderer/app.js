@@ -460,7 +460,9 @@ function renderHomeServers() {
   document.getElementById('homeServerCount').textContent = String(servers.length);
   const empty = document.getElementById('homeEmptyServers');
   empty.hidden = servers.length > 0;
-  empty.textContent = 'Добавьте подписку — здесь появятся серверы.';
+  empty.textContent = currentState.serviceAvailable === false
+    ? 'Список серверов будет доступен после восстановления связи со службой.'
+    : 'Добавьте подписку — здесь появятся серверы.';
 }
 
 function renderSubscriptions(subscriptions, activeId) {
@@ -873,7 +875,8 @@ function renderStatus(state) {
     connected: 'Подключено',
     reconnecting: 'Ожидаем подключения…',
     disconnecting: 'Отключение…',
-    error: 'Ошибка'
+    error: 'Ошибка',
+    unavailable: 'Служба недоступна'
   };
   const connectionActive = state.canReleaseServiceGuard || ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(state.status);
   const selectedServer = state.servers.find((server) => server.id === state.selectedServerId && server.supported);
@@ -885,23 +888,27 @@ function renderStatus(state) {
     reconnecting: 'Остановить переподключение',
     disconnecting: 'Подключить VPN'
   };
-  const powerLabel = (state.canReleaseServiceGuard ? 'Отключить VPN' : powerLabels[state.status])
+  const serviceStopped = state.serviceAvailable === false && state.serviceState === 'stopped';
+  const powerLabel = state.serviceAvailable === false ? (serviceStopped
+    ? 'Запустите службу кнопкой ниже.' : 'Состояние VPN станет доступно после восстановления связи со службой.')
+    : (state.canReleaseServiceGuard ? 'Отключить VPN' : powerLabels[state.status])
     || (missingSelectedApps ? 'Сначала выберите приложение' : !selectedServer ? 'Сначала выберите сервер' : 'Подключить VPN');
   elements.statusBadge.className = `status-badge ${state.status === 'connected' ? 'online' : state.status}`;
   elements.statusBadge.querySelector('span').textContent = labels[state.status] || state.status;
   for (const button of [elements.powerButton]) {
     button.classList.toggle('on', state.status === 'connected');
     button.classList.toggle('busy', ['connecting', 'reconnecting'].includes(state.status));
-    button.disabled = cannotConnect;
+    button.disabled = state.serviceAvailable === false || cannotConnect;
     button.title = powerLabel;
     button.setAttribute('aria-label', powerLabel);
     button.setAttribute('aria-pressed', String(state.status === 'connected'));
   }
   document.getElementById('homeConnectionStatus').textContent = labels[state.status] || state.status;
-  document.getElementById('serviceStartButton').hidden = !state.canStartService;
+  const serviceButton = document.getElementById('serviceStartButton');
+  serviceButton.hidden = !state.canStartService && !serviceStopped;
   const hint = document.getElementById('homeConnectionHint');
-  hint.hidden = !cannotConnect;
-  hint.textContent = cannotConnect ? powerLabel : '';
+  hint.hidden = !cannotConnect && state.serviceAvailable !== false;
+  hint.textContent = hint.hidden ? '' : powerLabel;
   document.getElementById('homeManageButton').hidden = !(cannotConnect && missingSelectedApps);
   document.getElementById('homeSubscriptionsButton').hidden = Boolean(state.subscriptionConfigured);
   const nextSessionView = state.status === 'connected' ? state.selectedServerId : '';
@@ -1014,7 +1021,7 @@ function render(state) {
     ? `${selected.transport.toUpperCase()} · ${selected.security.toUpperCase()}`
     : 'Добавьте VLESS-подписку';
   const activeSubscription = (state.subscriptions || []).find((item) => item.id === state.activeSubscriptionId);
-  document.getElementById('homeSubscriptionName').textContent = activeSubscription?.name || 'Подписка не выбрана';
+  document.getElementById('homeSubscriptionName').textContent = activeSubscription?.name || (state.serviceAvailable === false ? 'Нет связи со службой' : 'Подписка не выбрана');
   const homeServerName = document.getElementById('homeServerName');
   homeServerName.textContent = elements.selectedServerName.textContent;
   homeServerName.title = selected?.name || '';

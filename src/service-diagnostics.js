@@ -1,7 +1,7 @@
 const { randomBytes } = require('node:crypto');
 const { setTimeout: delay } = require('node:timers/promises');
 
-function createServiceDiagnostics({ probe, ping }) {
+function createServiceDiagnostics({ probe }) {
   let current;
 
   function start(work) {
@@ -29,12 +29,6 @@ function createServiceDiagnostics({ probe, ping }) {
           }
         });
         return { status: result.status, reason: result.reason };
-      });
-    },
-    startPing(servers) {
-      return start(async job => {
-        const signal = AbortSignal.any([job.controller.signal, AbortSignal.timeout(300000)]);
-        return { results: await ping(servers, signal) };
       });
     },
     poll(id) { return current?.id === id ? current.response : null; },

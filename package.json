@@ -1,6 +1,6 @@
 {
   "name": "temple-tunnel",
-  "version": "0.14.27",
+  "version": "0.15.4",
   "description": "Windows VLESS client with simple per-app tunneling",
   "main": "src/main.js",
   "author": "Local build",
@@ -8,10 +8,12 @@
   "scripts": {
     "start": "electron .",
     "test": "node --test",
-    "pack": "electron-builder --dir",
-    "dist": "pwsh -NoProfile -ExecutionPolicy Bypass -File tools/build-service-preview.ps1 -Integrated",
+    "pack": "pnpm run build:windows && electron-builder --dir",
+    "dist": "pnpm run build:windows && electron-builder --win nsis",
+    "build:service": "pwsh -NoProfile -ExecutionPolicy Bypass -File ./tools/build-service.ps1",
     "build:guard": ".\\tools\\build-network-guard.cmd",
-    "build:core-host": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-core-host.ps1"
+    "build:core-host": "powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\build-core-host.ps1",
+    "build:windows": "pnpm run build:service && .\\tools\\build-network-guard.cmd artifacts\\service"
   },
   "build": {
     "directories": {
@@ -30,6 +32,10 @@
       {
         "from": "build/icon.ico",
         "to": "tray.ico"
+      },
+      {
+        "from": "artifacts/service/temple-service.exe",
+        "to": "bin/temple-service.exe"
       },
       {
         "from": "vendor/core-host",
@@ -54,7 +60,7 @@
         ]
       },
       {
-        "from": "vendor/network-guard",
+        "from": "artifacts/service",
         "to": "bin",
         "filter": [
           "network-guard.exe"
@@ -64,11 +70,12 @@
     "win": {
       "icon": "build/icon.ico",
       "target": "nsis",
-      "requestedExecutionLevel": "requireAdministrator"
+      "requestedExecutionLevel": "asInvoker"
     },
     "nsis": {
       "oneClick": false,
-      "allowToChangeInstallationDirectory": true,
+      "perMachine": true,
+      "allowToChangeInstallationDirectory": false,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
       "shortcutName": "Temple Tunnel",

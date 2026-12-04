@@ -2,21 +2,23 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
-const source = fs.readFileSync(require.resolve('../src/main'), 'utf8');
-const code = source.slice(source.indexOf('async function refreshSubscription('), source.indexOf('function createWindow()'));
+const source = fs.readFileSync(require.resolve('../src/runtime'), 'utf8');
+const code = source.slice(source.indexOf('async function refreshSubscription('), source.indexOf('app.whenReady().then('));
 function fixture(downloaded, running = false) {
   const active = {id:'sub',source:'https://example.com',servers:[{id:'one'}],selectedServerId:'one'};
   let restarts = 0;
-  const ctx = {subscriptionUpdateInFlight:false,
-    isLocalTunnelActive: () => running,
-    serviceSession: undefined,
-    tunnel: { tunnelOperationId: () => 0, manualDisconnectId: () => 0, manualStopSince: id => id !== 0,
-      isTunnelActive: () => running, resetLatencies() {}, startTunnel: async () => { restarts++; } },
+  const ctx = {subscriptionUpdateInFlight:false, tunnelOperationId:0, manualDisconnectId:0,
+    manualStopSince:id=>id!==ctx.manualDisconnectId,
     state:{activeSubscriptionId:'sub',selectedServerId:'one',status:running?'connected':'disconnected'},
     activeSubscription:()=>active, subscriptionUrl:()=>active.source,
-    downloadSubscription:async()=>downloaded, subscriptions:()=>[active],
+    downloadSubscription:async()=>downloaded, subscriptions:()=>[active], isTunnelActive:()=>running,
     publicState:()=>ctx.state, chooseServerId:(list,id)=>list.some(s=>s.id===id)?id:list[0].id,
-    storeSubscriptions(){}, saveState:async()=>{},pushState(){},log(){},Map};
+    storeSubscriptions(){}, saveState:async()=>{}, startTunnel:async()=>{restarts++;},pushState(){},log(){},Map};
+  ctx.tunnel = {
+    tunnelOperationId: () => ctx.tunnelOperationId, manualDisconnectId: () => ctx.manualDisconnectId,
+    manualStopSince: ctx.manualStopSince, isTunnelActive: ctx.isTunnelActive, startTunnel: ctx.startTunnel,
+    resetLatencies() {}
+  };
   vm.createContext(ctx);vm.runInContext(code,ctx);
   return {ctx,active,restarts:()=>restarts};
 }

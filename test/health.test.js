@@ -10,12 +10,12 @@ function harness(results, cancel = false) {
   let now = 0;
   let calls = 0;
   const messages = [];
-  const sourcePath = path.join(__dirname, '../src/main.js');
+  const sourcePath = path.join(__dirname, '../src/runtime.js');
   const realRequire = createRequire(sourcePath);
   const context = vm.createContext({
     require(name) {
       if (name === './tunnel-controller') return loadTunnelController(context);
-      if (name === 'electron') return { app: {disableHardwareAcceleration() {}, requestSingleInstanceLock: () => true, on() {}, whenReady: () => ({then() {}})} };
+      if (name === './service-platform') return { events: { emit() {} }, app: { isOnline: () => true, on() {}, whenReady: () => ({ then() {} }) } };
       if (name === './latency') return {...realRequire(name), checkTunnelReadiness: async () => {
         calls++;
         if (cancel && calls === 2) context.runTunnelTest('tunnelOperationId++; state.status="disconnected";');
