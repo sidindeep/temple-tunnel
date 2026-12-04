@@ -6,5 +6,9 @@ for /f "usebackq delims=" %%I in (`"%VSWHERE%" -latest -products * -requires Mic
 if not defined VSPATH (echo Visual Studio C++ Build Tools not found.& exit /b 1)
 call "%VSPATH%\VC\Auxiliary\Build\vcvars64.bat" >nul
 if errorlevel 1 exit /b 1
-if not exist "%~dp0..\vendor\network-guard" mkdir "%~dp0..\vendor\network-guard"
-cl /nologo /std:c++17 /EHsc /W4 /O2 /MT /DUNICODE /D_UNICODE "%~dp0network-guard.cpp" /Fo"%~dp0..\vendor\network-guard\network-guard.obj" /Fe"%~dp0..\vendor\network-guard\network-guard.exe" /link /SUBSYSTEM:CONSOLE /DYNAMICBASE /NXCOMPAT
+set "OUTPUT=%~1"
+if not defined OUTPUT set "OUTPUT=%~dp0..\vendor\network-guard"
+set "SOURCE=%~2"
+if not defined SOURCE set "SOURCE=%~dp0network-guard.cpp"
+if not exist "%OUTPUT%" mkdir "%OUTPUT%"
+cl /nologo /std:c++17 /EHsc /W4 /O2 /MT /DUNICODE /D_UNICODE "%SOURCE%" /Fo"%OUTPUT%\network-guard.obj" /Fe"%OUTPUT%\network-guard.exe" /link /SUBSYSTEM:CONSOLE /DYNAMICBASE /NXCOMPAT

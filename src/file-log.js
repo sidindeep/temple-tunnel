@@ -3,6 +3,19 @@ const path = require('node:path');
 const crypto = require('node:crypto');
 const { StringDecoder } = require('node:string_decoder');
 
+const CONNECTION_RESET_DIAGNOSTIC = 'Удалённая сторона сбросила отдельное соединение; это не означает отключение всего VPN.';
+const CONNECTION_REFUSED_DIAGNOSTIC = 'Соединение отклонено.';
+const CONNECTION_TIMEOUT_DIAGNOSTIC = 'Истёк тайм-аут сетевого запроса.';
+const CONNECTION_FAILURES = new Map([
+  [CONNECTION_RESET_DIAGNOSTIC, 'reset'],
+  [CONNECTION_REFUSED_DIAGNOSTIC, 'refused'],
+  [CONNECTION_TIMEOUT_DIAGNOSTIC, 'timeout']
+]);
+const CONNECTION_ROUTE_LABELS = { direct: 'напрямую', vpn: 'через VPN' };
+const MAX_TRACKED_CONNECTIONS = 16384;
+const RECENT_LOG_LIMIT = 120;
+const RECENT_SCAN_BYTES = 512 * 1024;
+
 function sanitizeLog(message) {
   return String(message)
     .replace(/\x1b\[[0-9;]*m/g, '')
@@ -20,11 +33,11 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
   await fs.mkdir(directory, { recursive: true });
   const keyFile = path.join(directory, 'journal-key.dpapi');
   let key;
-  try { key = Buffer.from(unprotect(await fs.readFile(keyFile)), 'base64'); }
+  try { key = Buffer.from(String(await unprotect(await fs.readFile(keyFile))), 'base64'); }
   catch (error) {
     if (error.code !== 'ENOENT') throw new Error('Не удалось открыть ключ журнала.');
     key = crypto.randomBytes(32);
-    await fs.writeFile(keyFile, protect(key.toString('base64')), { flag: 'wx', mode: 0o600 });
+    await fs.writeFile(keyFile, await protect(key.toString('base64')), { flag: 'wx', mode: 0o600 });
   }
   if (key.length !== 32) throw new Error('Неверный ключ журнала.');
   const file = path.join(directory, 'temple-tunnel.enc');
@@ -69,6 +82,21 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
       reported = false;
     });
   }
+  function decryptEntry(line) {
+    const data = Buffer.from(line, 'base64');
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
+    decipher.setAuthTag(data.subarray(12, 28));
+    const item = JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
+    return { time: item.time, message: sanitizeLog(item.message) };
+  }
+
+  function readAfterFlush(read) {
+    flush();
+    const job = queue.then(read);
+    queue = job.catch(() => {});
+    return job;
+  }
+
   return {
     write(message) {
       const clean = sanitizeLog(message).slice(0, Math.min(4096, Math.max(32, Math.floor(maxBytes / 12))));
@@ -78,30 +106,119 @@ async function createFileLog(directory, { protect, unprotect, maxBytes = 5 * 102
       if (!timer) { timer = setTimeout(flush, 250); timer.unref?.(); }
     },
     flush,
-    async exportText() {
-      await flush();
-      const rows = [];
-      // Serialize reading with rotation/writes to keep export consistent.
-      const job = queue.then(async () => {
+    recentEntries() {
+      return readAfterFlush(async () => {
+        const entries = [];
+        const cutoff = Date.now() - days * 86400000;
+        let remaining = RECENT_SCAN_BYTES;
+        for (const name of files) {
+          let handle;
+          try { handle = await fs.open(name, 'r'); } catch (error) {
+            if (error.code === 'ENOENT') continue;
+            throw error;
+          }
+          try {
+            const { size } = await handle.stat();
+            const start = Math.max(0, size - remaining);
+            const chunks = [];
+            for await (const chunk of handle.createReadStream({ start, autoClose: false })) chunks.push(chunk);
+            const lines = Buffer.concat(chunks).toString('utf8').split('\n');
+            remaining -= size - start;
+            for (let index = lines.length - 1; index >= Number(start > 0); index--) {
+              if (!lines[index]) continue;
+              let entry;
+              try { entry = decryptEntry(lines[index]); } catch { continue; }
+              if (Date.parse(entry.time) >= cutoff) entries.push(entry);
+              if (entries.length === RECENT_LOG_LIMIT) return entries.reverse();
+            }
+            if (!remaining) break;
+          } finally {
+            await handle.close();
+          }
+        }
+        return entries.reverse();
+      });
+    },
+    exportText() {
+      return readAfterFlush(async () => {
+        const rows = [];
         for (const name of [...files].reverse()) {
           let content;
           try { content = await fs.readFile(name, 'utf8'); } catch (e) { if (e.code === 'ENOENT') continue; throw e; }
           for (const line of content.split('\n').filter(Boolean)) {
             try {
-              const data = Buffer.from(line, 'base64');
-              const decipher = crypto.createDecipheriv('aes-256-gcm', key, data.subarray(0, 12));
-              decipher.setAuthTag(data.subarray(12, 28));
-              const item = JSON.parse(Buffer.concat([decipher.update(data.subarray(28)), decipher.final()]).toString('utf8'));
-              if (Date.parse(item.time) >= Date.now() - days * 86400000) rows.push(`${item.time}  ${sanitizeLog(item.message)}`);
+              const { time, message } = decryptEntry(line);
+              if (Date.parse(time) >= Date.now() - days * 86400000) rows.push(`${time}  ${message}`);
             } catch { rows.push('[Повреждённая запись пропущена]'); }
           }
         }
+        return rows.join('\n') + '\n';
       });
-      queue = job.catch(() => {});
-      await job;
-      return rows.join('\n') + '\n';
     }
   };
+}
+
+// Keep only the executable basename and route for each connection, scoped to one core process.
+function readSingBoxConnection(connections, message) {
+  const line = message.replace(/\x1b\[[0-9;]*m/g, '');
+  const match = /^(?:[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} )?(TRACE|DEBUG|INFO|WARN|ERROR|FATAL|PANIC)\s+\[(\d{1,10}) [^\s\]]+\] ([^:\s]+): (.*)$/.exec(line);
+  if (!match) return /^(?:[+-]\d{4} \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} )?(?:TRACE|DEBUG)\s/.test(line) ? null : undefined;
+  const [, severity, id, component, detail] = match;
+  const started = severity === 'INFO' && component.startsWith('inbound/')
+    && /^inbound (?:packet |redirect )?connection from /.test(detail);
+  if (started) {
+    connections.delete(id);
+  }
+
+  let application;
+  if (severity === 'INFO' && component === 'router' && detail.startsWith('found process path: ')) {
+    const executable = detail.slice('found process path: '.length).split(/, user(?: id)?: /, 1)[0];
+    const basename = path.win32.basename(executable);
+    // Reject extra dots and address punctuation as well as control characters.
+    if (path.win32.isAbsolute(executable) && /^[\p{L}\p{M}\p{N} _()+-]{1,120}\.exe$/iu.test(basename)) {
+      application = basename;
+    }
+  }
+
+  const dialFailure = component === 'connection'
+    && /^(?:open (?:packet )?connection to \S+ |listen packet connection using +)using (outbound\/[^\s:]+): /.exec(detail);
+  const outbound = severity === 'INFO' && /^outbound (?:packet )?connection(?: to |$)/.test(detail)
+    ? component : dialFailure?.[1];
+  let route;
+  if (outbound === 'outbound/direct[direct]') route = 'direct';
+  if (/^outbound\/(?:vless|hysteria2|socks)\[(?:proxy|node-[a-f0-9]{24})\]$/.test(outbound || '')
+    || outbound === 'outbound/selector[proxy]') route = 'vpn';
+
+  const fromTunnel = started && component === 'inbound/tun[tun-in]';
+  if (fromTunnel || application || route) {
+    const metadata = connections.get(id) || {};
+    if (fromTunnel) {
+      metadata.fromTunnel = true;
+      metadata.protocol = detail.startsWith('inbound packet ') ? 'udp'
+        : detail.startsWith('inbound connection ') ? 'tcp' : '';
+    }
+    if (application) metadata.application = application;
+    if (route) metadata.route = route;
+    connections.delete(id);
+    connections.set(id, metadata);
+    if (connections.size > MAX_TRACKED_CONNECTIONS) connections.delete(connections.keys().next().value);
+  }
+  const metadata = connections.get(id);
+  const reject = severity === 'DEBUG' && component === 'router' && metadata?.fromTunnel && !metadata.blocked
+    && /^match\[(\d+)\](?: .*)? => reject(?:\([a-z]+\))?$/.exec(detail);
+  if (reject) {
+    metadata.blocked = true;
+    const reason = /\bip_version=6\b/.test(detail) ? 'ipv6' : 'rule';
+    const rule = reason === 'ipv6' ? 'ipv6' : /\bdomain_suffix[=\[]/.test(detail) ? 'site'
+      : /\bip_cidr[=\[]/.test(detail) ? 'address' : 'unknown';
+    return { block: { application: metadata.application || '', protocol: metadata.protocol, reason,
+      rule, ruleNumber: Number(reject[1]) + 1 } };
+  }
+  if (severity === 'INFO' || severity === 'DEBUG' || severity === 'TRACE') return null;
+  const isTrafficError = component === 'connection' || component === 'router'
+    || component === 'inbound/tun[tun-in]' || component.startsWith('outbound/');
+  return { id, severity, application: metadata?.application, route: metadata?.route,
+    traffic: metadata?.fromTunnel && isTrafficError ? metadata : undefined };
 }
 
 // Persist categories only; never pass raw core output or configuration into the journal.
@@ -146,9 +263,9 @@ function coreDiagnostic(message) {
     return `Ошибка создания или запуска локального VPN-интерфейса. Этап: ${phase}; причина: ${cause}${code ? `; системный код: ${code[1]}` : ''}.`;
   }
   if (/operation not permitted|access is denied/.test(text)) return 'Сетевая операция отклонена; это не подтверждает ошибку запуска VPN-интерфейса.';
-  if (/timeout|timed out|deadline exceeded/.test(text)) return 'Истёк тайм-аут сетевого запроса.';
-  if (/connection refused|actively refused/.test(text)) return 'Соединение отклонено.';
-  if (/connection reset|forcibly closed|wsarecv/.test(text)) return 'Удалённая сторона сбросила отдельное соединение; это не означает отключение всего VPN.';
+  if (/timeout|timed out|deadline exceeded/.test(text)) return CONNECTION_TIMEOUT_DIAGNOSTIC;
+  if (/connection refused|actively refused/.test(text)) return CONNECTION_REFUSED_DIAGNOSTIC;
+  if (/connection reset|forcibly closed|wsarecv/.test(text)) return CONNECTION_RESET_DIAGNOSTIC;
   if (/network is unreachable|network unreachable|no route to host|host is unreachable|unreachable network/.test(text)) return 'Нет сетевого маршрута до адреса назначения.';
   if (/no such host|name resolution|server misbehaving|nxdomain|dns.*(?:failed|error)/.test(text)) return 'Ошибка DNS: не удалось получить адрес сайта или сервера.';
   if (/context canceled|context cancelled|operation was canceled|operation canceled/.test(text)) return 'Сетевой запрос отменён приложением или при переключении соединения.';
@@ -190,4 +307,7 @@ function attachCoreLogReader(stream, onLine) {
   stream.on('data', chunk => consume(decoder.write(chunk)));
   stream.on('end', () => consume(decoder.end(), true));
 }
-module.exports = { createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader };
+module.exports = {
+  createFileLog, sanitizeLog, coreDiagnostic, isLocalCoreFailure, attachCoreLogReader,
+  readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS, RECENT_LOG_LIMIT
+};

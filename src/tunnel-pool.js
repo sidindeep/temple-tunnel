@@ -1,6 +1,7 @@
 const crypto = require('node:crypto');
 const http = require('node:http');
 const { buildOutbound } = require('./singbox');
+const { readConnectionSnapshot } = require('./session-telemetry');
 
 function poolKey(state, servers) {
   return crypto.createHash('sha256').update(JSON.stringify([
@@ -10,7 +11,7 @@ function poolKey(state, servers) {
 }
 
 // XHTTP members use distinct SOCKS listeners inside one shared Xray process.
-function preparePool(config, active, candidates, port, bridgePorts = new Map(), probePorts = new Map()) {
+function preparePool(config, active, candidates, api, bridgePorts = new Map(), probePorts = new Map()) {
   if (active.transport === 'xhttp' && !bridgePorts.has(active.id)) return null;
   const members = new Map();
   const outbounds = [];
@@ -27,13 +28,11 @@ function preparePool(config, active, candidates, port, bridgePorts = new Map(), 
     } catch { /* An invalid reserve must not prevent the working server starting. */ }
   }
   if (members.size < 2) return null;
-  const secret = crypto.randomBytes(32).toString('hex');
   config.outbounds = [
     { type: 'selector', tag: 'proxy', outbounds: [...members.values()],
       default: members.get(active.id), interrupt_exist_connections: true },
     ...outbounds, direct
   ];
-  config.experimental = { clash_api: { external_controller: `127.0.0.1:${port}`, secret } };
   const checks = new Map();
   for (const [id, listenPort] of probePorts) {
     if (!members.has(id)) continue;
@@ -42,7 +41,7 @@ function preparePool(config, active, candidates, port, bridgePorts = new Map(), 
     config.route.rules.unshift({inbound:tag, action:'route', outbound:members.get(id)});
     checks.set(id,listenPort);
   }
-  return { port, secret, members, bridgeIds:new Set(bridgePorts.keys()), probePorts:checks,
+  return { ...api, members, bridgeIds:new Set(bridgePorts.keys()), probePorts:checks,
     activeId: active.id, checks:new Map(), activeConfirmedAt:Date.now() };
 }
 
@@ -66,4 +65,41 @@ function selectOutbound(pool, id, signal) {
   });
 }
 
-module.exports = { poolKey, preparePool, selectOutbound };
+function closeConnection({ port, secret }, id, signal) {
+  return new Promise((resolve, reject) => {
+    const request = http.request({
+      hostname: '127.0.0.1', port, path: `/connections/${id}`, method: 'DELETE', agent: false, signal,
+      headers: { Authorization: `Bearer ${secret}` }
+    }, response => {
+      response.resume();
+      response.once('end', () => response.statusCode === 204 ? resolve() : reject(new Error('Core rejected connection close')));
+      response.once('error', reject);
+    });
+    request.once('error', reject);
+    request.end();
+  });
+}
+
+async function closeOldOutboundConnections(pool, selectedId, signal) {
+  const selected = pool.members.get(selectedId);
+  if (!selected) throw new Error('Server is not prepared');
+  const deadline = AbortSignal.timeout(1200);
+  const cancellation = signal ? AbortSignal.any([signal, deadline]) : deadline;
+  const { connections } = await readConnectionSnapshot(pool, cancellation);
+  if (connections === null) return { closed: 0, missed: 0 };
+  if (!Array.isArray(connections)) throw new Error('Invalid Clash API connections');
+  const members = new Set(pool.members.values());
+  const outdated = connections.filter(({ id, chains }) =>
+    typeof id === 'string' && /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(id)
+    && Array.isArray(chains) && chains.includes('proxy') && !chains.includes(selected)
+    && chains.some(tag => members.has(tag)));
+  let closed = 0;
+  for (let index = 0; index < outdated.length && !cancellation.aborted; index += 8) {
+    const batch = await Promise.allSettled(outdated.slice(index, index + 8)
+      .map(({ id }) => closeConnection(pool, id, cancellation)));
+    closed += batch.filter(result => result.status === 'fulfilled').length;
+  }
+  return { closed, missed: outdated.length - closed };
+}
+
+module.exports = { poolKey, preparePool, selectOutbound, closeOldOutboundConnections };

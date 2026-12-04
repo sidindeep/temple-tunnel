@@ -1,12 +1,32 @@
 const test=require('node:test'),assert=require('node:assert/strict'),vm=require('node:vm'),fs=require('node:fs');
 const {EventEmitter}=require('node:events');
 const {connectionError,classifyConnectionError,connectionErrorMessages}=require('../src/connection-errors');
-const {coreDiagnostic,isLocalCoreFailure}=require('../src/file-log');
-const source=fs.readFileSync(require.resolve('../src/runtime'),'utf8');
+const {coreDiagnostic,isLocalCoreFailure,readSingBoxConnection,CONNECTION_RESET_DIAGNOSTIC,CONNECTION_FAILURES,CONNECTION_ROUTE_LABELS}=require('../src/file-log');
+const {createJournalActivity,formatJournalActivity}=require('../src/journal-activity');
+
+test('an actual route reject is recorded once for TUN and exported without destination data', () => {
+  const connections = new Map();
+  const activity = createJournalActivity(() => 1800000);
+  readSingBoxConnection(connections, 'INFO [12 0ms] inbound/tun[tun-in]: inbound packet connection from 192.0.2.1:78');
+  readSingBoxConnection(connections, 'INFO [12 0ms] router: found process path: C:\\Users\\Private\\Browser.exe');
+  assert.equal(readSingBoxConnection(connections, 'DEBUG [12 0ms] router: match[4] => sniff'), null);
+  const reject = 'DEBUG [12 1ms] router: match[5] domain_suffix=private.example => reject';
+  const event = readSingBoxConnection(connections, reject);
+  activity.recordBlock(event.block);
+  assert.equal(readSingBoxConnection(connections, reject), null);
+  assert.equal(readSingBoxConnection(connections, 'DEBUG [34 0ms] router: match[4] => reject'), null);
+  const snapshot = activity.snapshot();
+  assert.deepEqual(snapshot.blocks, [{ at: 1800000, application: 'Browser.exe', protocol: 'udp',
+    rule: 'site', ruleNumber: 6, label: 'Правило маршрутизации' }]);
+  assert.equal(snapshot.total, 0);
+  assert.match(formatJournalActivity(snapshot), /Browser\.exe\tUDP/);
+  assert.doesNotMatch(formatJournalActivity(snapshot), /private\.example|192\.0\.2/);
+});
+const source=fs.readFileSync(require.resolve('../src/tunnel-controller'),'utf8');
 function verificationFixture(status, freshAuth = false) {
  const child={exitCode:null,authErrorCount:4};
  const context=vm.createContext({Date,setTimeout,connectionError,connectionErrorMessages,
-  xrayProcess:null,waitForLocalPort:async()=>{},log:()=>{},
+  xrayProcess:null,waitForLocalPort:async()=>{},host:{log:()=>{}},
   checkTunnelReadiness:async()=>{if(freshAuth)child.authErrorCount++;return {status,ms:12};}});
  vm.runInContext(source.slice(source.indexOf('async function waitForVerifiedTunnel('),source.indexOf('function waitForProcessExit(')),context);
  return ()=>context.waitForVerifiedTunnel(child,12345);
@@ -66,8 +86,8 @@ test('journal identifies the Wintun collision without retaining raw core output'
 });
 
 test('network permission errors cannot poison a running TUN or combine across log lines',()=>{
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:()=>{}});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:()=>{}}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box',Buffer.from('INFO Wintun initialized\nERROR outbound: dial tcp: operation not permitted\n'));
  assert.equal(child.localFailure,undefined);
@@ -79,8 +99,8 @@ test('network permission errors cannot poison a running TUN or combine across lo
 });
 
 test('DNS transport startup errors are local configuration failures with their safe reason',async()=>{
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:()=>{}});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:()=>{}}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box','FATAL start service: start dns/udp[dns-direct]: detour to an empty direct outbound makes no sense','stderr');
  assert.equal(child.localFailure,undefined);
@@ -90,12 +110,62 @@ test('DNS transport startup errors are local configuration failures with their s
 });
 test('core output tracking stores only counts and fixed diagnostic categories',()=>{
  const logs=[];
- const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,log:message=>logs.push(message)});
- vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function corePath(')),context);
+ const context=vm.createContext({Date,coreDiagnostic,isLocalCoreFailure,host:{log:message=>logs.push(message)}});
+ vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('),source.indexOf('function chooseTunAddress(')),context);
  const child={};
  context.readDiagnosticCoreLog(child,'sing-box','ERROR open interface take too much time to finish! private.example token=secret','stderr');
  assert.equal(child.startupLineCounts.stderr,1);
  assert.equal(child.startupLineCounts.stdout,0);
  assert.match(child.startupLastDiagnostic,/Windows задерживает/);
  assert.doesNotMatch(JSON.stringify(child.startupLastDiagnostic)+logs.join(' '),/private\.example|secret/);
+});
+
+test('sing-box resets use the matching application and outbound without disclosing endpoints', () => {
+  const logs = [];
+  const journalActivity = createJournalActivity();
+  const context = vm.createContext({
+    Date, coreDiagnostic, isLocalCoreFailure, readSingBoxConnection, CONNECTION_RESET_DIAGNOSTIC, CONNECTION_FAILURES, CONNECTION_ROUTE_LABELS,
+    host: { journalActivity, log: message => logs.push(message) }
+  });
+  vm.runInContext(source.slice(source.indexOf('function readDiagnosticCoreLog('), source.indexOf('function chooseTunAddress(')), context);
+  const child = { singBoxConnections: new Map() };
+  const emit = (head, body) => context.readDiagnosticCoreLog(child, 'sing-box', head + body, 'stderr');
+  const reset = 'connection: connection download closed: read tcp 192.0.2.10:12->[2001:db8::1]:443: connection reset by peer';
+  emit('+0300 2026-11-21 20:53:34 \x1b[36mINFO\x1b[0m [\x1b[38;5;199m123\x1b[0m 2ms] ',
+    'router: found process path: C:\\Users\\Private\\Браузер.exe, user: Private');
+  emit('INFO [456 2ms] ', 'router: found process path: C:\\Apps\\Chat App.exe');
+  emit('INFO [123 3ms] ', 'outbound/direct[direct]: outbound connection to wsarecv.example:443');
+  emit('INFO [456 3ms] ', 'outbound/socks[node-0123456789abcdef01234567]: outbound connection to hidden.example:443');
+  assert.deepEqual(logs, []);
+
+  emit('ERROR [456 4ms] ', reset);
+  emit('ERROR [789 4ms] ', reset);
+  emit('ERROR [123 4ms] ', reset);
+  emit('ERROR [123 4ms] ', reset);
+  emit('INFO [123 0ms] ', 'inbound/tun[tun-in]: inbound connection from 192.0.2.10:12');
+  emit('INFO [123 1ms] ', 'router: found process path: C:\\Apps\\sensitive.example.exe');
+  emit('ERROR [123 2ms] ', 'connection: open connection to hidden.example:443 using outbound/selector[proxy]: connection reset');
+
+  assert.equal(logs.length, 4);
+  assert.match(logs[0], /\[sing-box, stderr, ERROR\].*Приложение: Chat App\.exe\. Маршрут: через VPN\./);
+  assert.match(logs[1], /Приложение: не определено\. Маршрут: не определён\./);
+  assert.match(logs[2], /Приложение: Браузер\.exe\. Маршрут: напрямую\./);
+  assert.match(logs[3], /Приложение: не определено\. Маршрут: через VPN\./);
+  const stored = JSON.stringify([logs, [...child.singBoxConnections.values()]]);
+  assert.doesNotMatch(stored, /Private|\.example|192\.0\.2\.10|2001:db8|0123456789abcdef/);
+  emit('ERROR [123 3ms] ', reset);
+  emit('ERROR [123 4ms] ', 'connection: connection refused');
+  emit('ERROR [123 5ms] ', 'connection: dial timed out');
+  assert.deepEqual(journalActivity.snapshot().rows, [{ application: '', direct: 0, vpn: 1, unknown: 0, total: 1 }]);
+
+  emit('INFO [123 0ms] ', 'inbound/tun[tun-in]: inbound connection from 192.0.2.10:13');
+  emit('INFO [123 1ms] ', 'router: found process path: C:\\Apps\\Browser.exe');
+  emit('INFO [123 2ms] ', 'outbound/direct[direct]: outbound connection to hidden.example:443');
+  emit('ERROR [123 3ms] ', reset);
+  emit('INFO [124 0ms] ', 'inbound/mixed[health-in]: inbound connection from 192.0.2.10:14');
+  emit('ERROR [124 3ms] ', reset);
+  assert.equal(journalActivity.snapshot().total, 2);
+  assert.equal(journalActivity.snapshot().rows.find(row => row.application === 'Browser.exe').direct, 1);
+  assert.doesNotMatch(JSON.stringify(journalActivity.snapshot()), /Private|\.example|192\.0\.2\.10|2001:db8|0123456789abcdef/);
+  assert.doesNotMatch(formatJournalActivity(journalActivity.snapshot()), /Private|\.example|192\.0\.2\.10|2001:db8|0123456789abcdef/);
 });

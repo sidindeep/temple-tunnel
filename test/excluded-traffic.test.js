@@ -123,7 +123,7 @@ test('real core routes an excluded exact EXE before sniff/reject and rejects the
         // adapter with a local listener; no TUN, routes or personal profiles.
         config.inbounds = [{ type: 'mixed', tag: 'tun-in', listen: '127.0.0.1', listen_port: proxyPort }];
         config.log.level = 'debug';
-        const bypass = config.route.rules.findIndex(rule => rule.process_path?.includes(executable)
+        const bypass = config.route.rules.findIndex(rule => rule.process_path_regex
           && rule.inbound === 'tun-in' && rule.outbound === 'direct');
         assert.ok(bypass >= 0, 'Generated exact-process bypass rule must exist');
         assert.ok(bypass < config.route.rules.findIndex(rule => rule.action === 'sniff'), 'Bypass must precede sniff');

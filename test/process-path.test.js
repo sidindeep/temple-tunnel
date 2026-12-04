@@ -16,7 +16,8 @@ test('process picker resolves a service EXE when Windows hides its process image
   assert.ok(guardArguments({ mode: 'bypass', bypassApplications: [application] }, []).includes(file));
   const config = buildConfig({ server: { host: '192.0.2.1', port: 443, uuid: 'test', security: 'none' },
     mode: 'bypass', applications: [application] });
-  assert.ok(config.route.rules.some(rule => rule.process_path?.includes(file) && rule.outbound === 'direct'));
+  assert.ok(config.route.rules.some(rule => rule.outbound === 'direct' && rule.process_path_regex
+    ?.some(pattern => new RegExp(pattern.slice('(?i)'.length), 'i').test(file))));
 });
 
 test('process picker rejects a reused PID and unrelated EXE path', async () => {

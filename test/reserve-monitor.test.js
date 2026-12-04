@@ -1,6 +1,6 @@
 const test=require('node:test');
 const assert=require('node:assert/strict');
-const {nextReserve,preferPrepared,FRESH_MS}=require('../src/reserve-monitor');
+const {nextReserve,preferPrepared,FRESH_MS,INTERVAL_MS,FAILED_INTERVAL_MS}=require('../src/reserve-monitor');
 const {hedgeDelay}=require('../src/connection-selection');
 test('reserve rotation requires a healthy active path and does not recheck a fresh sample',()=>{
   const now=200000;
@@ -8,6 +8,23 @@ test('reserve rotation requires a healthy active path and does not recheck a fre
   assert.equal(nextReserve(pool,now),'c');
   pool.checks.set('c',{checkedAt:now,status:'error'});assert.equal(nextReserve(pool,now),undefined);
   pool.activeConfirmedAt=now-30000;assert.equal(nextReserve(pool,now+30000),undefined);
+});
+test('failed reserves back off longer than healthy reserves before rechecking',()=>{
+  const now=300000;
+  const pool={
+    activeId:'a',
+    activeConfirmedAt:now,
+    probePorts:new Map([['a',1],['b',2],['c',3]]),
+    checks:new Map([
+      ['b',{checkedAt:now-INTERVAL_MS-1,status:'error'}],
+      ['c',{checkedAt:now-INTERVAL_MS-1,status:'ok'}]
+    ])
+  };
+  assert.equal(nextReserve(pool,now),'c');
+  pool.checks.set('c',{checkedAt:now,status:'ok'});
+  assert.equal(nextReserve(pool,now),undefined);
+  pool.checks.set('b',{checkedAt:now-FAILED_INTERVAL_MS,status:'timeout'});
+  assert.equal(nextReserve(pool,now),'b');
 });
 test('fresh verified reserves take precedence; expired or failed samples do not',()=>{
   const candidates=[{id:'a'},{id:'b'},{id:'c'}];

@@ -1,4 +1,6 @@
+const path = require('node:path');
 const { customRules, proxyDns } = require('./routing-settings');
+const { defaultDnsPolicy } = require('./security-settings');
 
 function buildTls(server) {
   if (server.security === 'none') return undefined;
@@ -91,6 +93,10 @@ function buildRuleSets(ruleSetPaths) {
   ];
 }
 
+function escapeProcessPattern(value) {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
 function applicationRules(applications, destination) {
   const paths = [];
   const names = [];
@@ -99,10 +105,11 @@ function applicationRules(applications, destination) {
   for (const application of applications) {
     const applicationPath = String(application.path || '').trim();
     if (applicationPath) {
-      const identity = applicationPath.toLowerCase();
+      const windowsPath = path.win32.normalize(applicationPath);
+      const identity = windowsPath.toLowerCase();
       if (!knownPaths.has(identity)) {
         knownPaths.add(identity);
-        paths.push(applicationPath);
+        paths.push(`(?i)^${escapeProcessPattern(windowsPath)}$`);
       }
       continue;
     }
@@ -110,16 +117,16 @@ function applicationRules(applications, destination) {
     const identity = processName.toLowerCase();
     if (identity && !knownNames.has(identity)) {
       knownNames.add(identity);
-      names.push(processName);
+      names.push(`(?i)(?:^|[\\\\/])${escapeProcessPattern(processName)}$`);
     }
   }
   return [
-    ...(paths.length ? [{ process_path: paths, ...destination }] : []),
-    ...(names.length ? [{ process_name: names, ...destination }] : [])
+    ...(paths.length ? [{ process_path_regex: paths, ...destination }] : []),
+    ...(names.length ? [{ process_path_regex: names, ...destination }] : [])
   ];
 }
 
-function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPreset, healthPort = 0, ipv6Policy = 'block', dnsPolicy = 'routing', directDns, upstreamInterface }) {
+function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPreset, healthPort = 0, ipv6Policy = 'block', dnsPolicy = defaultDnsPolicy, directDns, upstreamInterface }) {
   const rules = [
     {
       domain_suffix: ['.local', '.localhost', '.lan'],
@@ -130,18 +137,15 @@ function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPres
   if (healthPort) rules.unshift({ inbound: 'dns-health-in', action: 'route', server: 'dns-proxy', disable_cache: true });
 
   rules.push(...customRules(customRouting, true).filter(rule => dnsPolicy !== 'vpn' || rule.action === 'reject'));
-  if (dnsPolicy === 'vpn') rules.push({ action: 'route', server: 'dns-proxy' });
-  if (useRussianBypass) {
+  if (dnsPolicy === 'routing' && useRussianBypass) {
     rules.push({ rule_set: 'geosite-category-ru', action: 'route', server: 'dns-direct' });
   }
-  if (mode === 'selected') {
+  if (dnsPolicy === 'routing' && mode === 'selected') {
     rules.push(...applicationRules(applications, { action: 'route', server: 'dns-proxy' }));
     // Windows DNS Client sends system lookups from a shared service, not the
     // requesting EXE. Keep explicit domain exceptions above this fallback.
-    if (dnsPolicy === 'routing') {
-      rules.push({ process_name: ['svchost.exe'], action: 'route', server: 'dns-proxy' });
-    }
-  } else if (mode === 'bypass') {
+    rules.push({ process_name: ['svchost.exe'], action: 'route', server: 'dns-proxy' });
+  } else if (dnsPolicy === 'routing' && mode === 'bypass') {
     rules.push(...applicationRules(applications, { action: 'route', server: 'dns-direct' }));
   }
 
@@ -154,13 +158,13 @@ function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPres
       proxyDns(dnsPreset)
     ],
     rules,
-    final: mode === 'full' || mode === 'bypass' ? 'dns-proxy' : 'dns-direct',
+    final: dnsPolicy === 'vpn' || mode !== 'selected' ? 'dns-proxy' : 'dns-direct',
     reverse_mapping: true,
     strategy: ipv6Policy === 'block' ? 'ipv4_only' : 'prefer_ipv4'
   };
 }
 
-function buildConfig({ server, applications, mode, russianSitesViaVpn = true, healthPort = 0, bridgePort = 0, tunAddress = '172.31.254.1/30', tunName = 'temple-tun', systemIPv6Disabled = false, systemIPv6Components, ruleSetPaths, customRouting, dnsPreset, ipv6Policy = 'block', dnsPolicy = 'routing', directDns, upstreamInterface }) {
+function buildConfig({ server, applications, mode, russianSitesViaVpn = true, healthPort = 0, bridgePort = 0, tunAddress = '172.31.254.1/30', tunName = 'temple-tun', systemIPv6Disabled = false, systemIPv6Components, ruleSetPaths, customRouting, dnsPreset, ipv6Policy = 'block', dnsPolicy = defaultDnsPolicy, directDns, upstreamInterface, logBlockEvents = false }) {
   if (!server) throw new Error('Сначала выберите сервер.');
   const normalizedApplications = Array.isArray(applications) ? applications : [];
   if (mode === 'selected' && applicationRules(normalizedApplications, {}).length === 0) {
@@ -175,13 +179,17 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
     rules.push({ inbound: 'dns-health-in', action: 'hijack-dns' });
     rules.push({ inbound: 'health-in', action: 'route', outbound: 'proxy' });
   }
-  if (mode === 'bypass' && normalizedApplications.length) {
+  if (dnsPolicy === 'vpn') {
+    rules.push({ inbound: 'tun-in', port: 53, action: 'hijack-dns' });
+  } else if (mode === 'bypass' && normalizedApplications.length) {
     // Our assigned DNS peer is a local resolver, never an external destination.
     // Other DNS sockets from an excluded EXE keep their native destination.
     const octets = tunAddress.split('/')[0].split('.').map(Number);
     octets[3] += 1;
     rules.push({ inbound: 'tun-in', ip_cidr: [`${octets.join('.')}/32`,
       ...(!systemIPv6Disabled ? ['fd7a:7465:6d70::2/128'] : [])], port: 53, action: 'hijack-dns' });
+  }
+  if (mode === 'bypass') {
     rules.push(...applicationRules(normalizedApplications, { inbound: 'tun-in', action: 'route', outbound: 'direct' }));
   }
   // Capture both families for protected traffic. Only a confirmed OS setting
@@ -210,7 +218,8 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
 
   return {
     $schema: 'https://sing-box.sagernet.org/schema.json',
-    log: { level: 'info', timestamp: true },
+    // The core emits applied reject rules at DEBUG, before Clash can track a connection.
+    log: { level: logBlockEvents && rules.some(rule => rule.action === 'reject') ? 'debug' : 'info', timestamp: true },
     // UDP DNS over the Xray SOCKS bridge can stall while TCP traffic already works.
     // Keep the same resolver, but use HTTPS unless the user chose another provider.
     dns: buildDns({ mode, applications: normalizedApplications, useRussianBypass, customRouting,
@@ -224,10 +233,9 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
         address: systemIPv6Disabled ? [tunAddress] : [tunAddress, 'fd7a:7465:6d70::1/126'],
         mtu: 1500,
         auto_route: true,
-        // Windows strict_route blocks other interfaces' DNS before EXE rules.
-        // Keep it for full protection and IPv4-only TUN when transition IPv6
-        // interfaces may still be enabled (DisabledComponents bit 0).
-        strict_route: mode === 'full' || (systemIPv6Disabled
+        // Windows strict_route blocks DNS queries sent on other interfaces.
+        // Split routing can opt out for compatibility with another VPN's DNS.
+        strict_route: dnsPolicy === 'vpn' || mode === 'full' || (systemIPv6Disabled
           && (!Number.isInteger(systemIPv6Components) || (systemIPv6Components & 0x11) !== 0x11)),
         stack: 'mixed'
       },

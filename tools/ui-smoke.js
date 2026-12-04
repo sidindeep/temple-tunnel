@@ -15,11 +15,97 @@ app.whenReady().then(async () => {
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
-      backgroundThrottling: false
+      backgroundThrottling: false,
+      offscreen: true
     }
   });
-  await window.loadFile(path.join(__dirname, '..', 'src', 'renderer', 'index.html'));
+  const packageArgument = process.argv.find(value => value.startsWith('--package-dir='));
+  const rendererFile = packageArgument
+    ? path.join(path.resolve(packageArgument.slice('--package-dir='.length)), 'resources', 'app.asar', 'src', 'renderer', 'index.html')
+    : path.join(__dirname, '..', 'src', 'renderer', 'index.html');
+  await window.loadFile(rendererFile);
   await new Promise((resolve) => setTimeout(resolve, 300));
+  const favoritesWork = await window.webContents.executeJavaScript(`(async () => {
+    if (document.getElementById('serverSearch')) return false;
+    const list = document.getElementById('homeServerList');
+    const star = () => list.querySelector('.server-favorite[data-server-id="two"]');
+    star().focus();
+    star().click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    if (list.firstElementChild.dataset.serverId !== 'two' || star().getAttribute('aria-pressed') !== 'true') return false;
+    if (list.querySelector('.server-row.selected').closest('.server-entry').dataset.serverId !== 'one') return false;
+    if (document.activeElement !== star()) return false;
+    star().click();
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return list.firstElementChild.dataset.serverId === 'one' && star().getAttribute('aria-pressed') === 'false';
+  })()`);
+  if (!favoritesWork) throw new Error('Server favorites UI failed');
+  const speedUi = await window.webContents.executeJavaScript(`(async () => {
+    const start = document.getElementById('homeSpeedButton');
+    if (!start.disabled) return false;
+    const selectedConnection = document.querySelector('#homeServerList .server-row.selected').getAttribute('aria-label');
+    const choices = document.querySelectorAll('#homeServerList .speed-server-checkbox');
+    if (choices[0].dataset.serverId !== 'one' || choices[1].dataset.serverId !== 'two') return false;
+    choices[0].click(); choices[1].click();
+    if (start.disabled || !start.textContent.includes('(2)')) return false;
+    if (document.querySelector('#homeServerList .server-row.selected').getAttribute('aria-label') !== selectedConnection) return false;
+    if (document.querySelectorAll('#homeServerList .speed-server-checkbox:checked').length !== 2) return false;
+    document.getElementById('homeSpeedMode').value = 'full';
+    document.getElementById('homeSpeedMode').dispatchEvent(new Event('change'));
+    if (document.getElementById('speedMode').value !== 'full') return false;
+    start.click();
+    if (document.getElementById('homeSpeedCancel').hidden || !start.disabled) return false;
+    if (!document.getElementById('homePage').classList.contains('active')) return false;
+    if ([...document.querySelectorAll('.speed-server-checkbox')].some(control => !control.disabled)) return false;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    return document.getElementById('speedResults').textContent.includes('100.0 Мбит/с')
+      && document.getElementById('speedResults').textContent.includes('50.0 Мбит/с')
+      && document.getElementById('speedResults').textContent.includes('разброс 298.0 Мбит/с')
+      && document.getElementById('speedResults').textContent.includes('52–147 мс')
+      && document.getElementById('speedResults').textContent.includes('3 с прогрева исключены')
+      && document.getElementById('speedResults').textContent.includes('скорость ещё растёт')
+      && document.getElementById('speedResults').textContent.includes('потоков 3')
+      && document.getElementById('speedResults').textContent.includes('единичная просадка')
+      && document.getElementById('speedResults').textContent.includes('типичный диапазон 90.0 Мбит/с — 120.0 Мбит/с')
+      && document.getElementById('speedResults').textContent.includes('около 1 с')
+      && document.querySelector('#homeServerList .server-entry[data-server-id="one"]').textContent.includes('Худшая просадка: 2.0 Мбит/с')
+      && document.querySelectorAll('#speedServerList .server-speed-summary').length === 2
+      && !document.querySelector('#speedServerList .server-entry[data-server-id="three"] .server-speed-summary')
+      && document.querySelector('#homeServerList .server-entry[data-server-id="one"]').textContent.includes('Медиана HTTP-отклика: 50 мс')
+      && document.getElementById('homeSpeedCancel').hidden && !start.disabled
+      && document.getElementById('homeSpeedResult').textContent === 'Проверка завершена · серверов: 2'
+      && document.getElementById('homePage').classList.contains('active');
+  })()`);
+  if (!speedUi) throw new Error('Speed measurement UI failed');
+  const compactResults = await window.webContents.executeJavaScript(`(async () => {
+    const first = () => document.querySelector('#homeServerList .server-entry[data-server-id="one"] .speed-inline-details');
+    if (!first() || first().open) return false;
+    const overview = document.querySelector('#homeServerList .speed-overview');
+    if (overview.children.length !== 3 || !overview.textContent.includes('100.0 Мбит/с') || !overview.textContent.includes('50 мс')) return false;
+    const panel = document.querySelector('.home-servers');
+    if (panel.scrollHeight > panel.clientHeight + 1) throw new Error("Panel overflow: " + panel.scrollHeight + "/" + panel.clientHeight);
+    if (document.getElementById('homeServerList').clientHeight < 150) throw new Error('List too short: ' + document.getElementById('homeServerList').clientHeight);
+    first().open = true;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    document.querySelector('#homeServerList .server-favorite[data-server-id="two"]').click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    if (!first().open) throw new Error("Disclosure lost after render");
+    document.querySelector('#homeServerList .server-favorite[data-server-id="two"]').click();
+    await new Promise(resolve => setTimeout(resolve, 20));
+    first().open = false;
+    await new Promise(resolve => setTimeout(resolve, 20));
+    return true;
+  })()`);
+  if (!compactResults) throw new Error('Compact speed results or scroll layout failed');
+  fs.mkdirSync(path.join(__dirname, '..', 'diagnostics', 'ui'), { recursive: true });
+  window.webContents.invalidate();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'home-speed-preview.png'), (await window.webContents.capturePage()).toPNG());
+  await window.webContents.executeJavaScript(`document.querySelector('[data-page="speed"]').click(); document.querySelector('#speedResults details').open = true`);
+  window.webContents.invalidate();
+  await new Promise(resolve => setTimeout(resolve, 300));
+  fs.mkdirSync(path.join(__dirname, '..', 'diagnostics', 'ui'), { recursive: true });
+  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'speed-preview.png'), (await window.webContents.capturePage()).toPNG());
   const checks = await window.webContents.executeJavaScript(`(async () => {
     const clickPage = (name) => {
       document.querySelector('[data-page="' + name + '"]').click();
@@ -41,7 +127,7 @@ app.whenReady().then(async () => {
     const logs = clickPage('logs');
     const home = clickPage('home');
     const warningVisible = !document.getElementById('warningBanner').hidden
-      && document.getElementById('warningBanner').textContent.includes('2 секунды');
+      && document.getElementById('warningText').textContent === 'Сервер недоступен. Пробуем резервный сервер.';
     const cancelRecoveryVisible = !document.getElementById('cancelReconnectButton').hidden;
     document.querySelector('[data-mode="full"]').click();
     await new Promise((resolve) => setTimeout(resolve, 20));
@@ -62,7 +148,7 @@ app.whenReady().then(async () => {
       row.textContent.includes('XHTTP Preview') && !row.classList.contains('unsupported')
     );
     const serverLatency = [...document.querySelectorAll('.server-latency')].some((node) => node.textContent.includes('мс'));
-    const serversInSubscriptionOrder = document.querySelector('.server-row .server-copy strong').textContent.includes('Финляндия');
+    const serversSortedByLatency = document.querySelector('.server-row .server-copy strong').textContent.includes('Нидерланды');
     const keyboardAccessibleServers = [...document.querySelectorAll('.server-row')].every((row) => row.tagName === 'BUTTON');
     const strategy = document.getElementById('connectionStrategy');
     const autoDefault = strategy.value === 'auto';
@@ -81,7 +167,9 @@ app.whenReady().then(async () => {
     const powerStopsImmediately = !power.classList.contains('on');
     await new Promise((resolve) => setTimeout(resolve, 20));
     const powerDisconnected = !power.classList.contains('on') && power.getAttribute('aria-pressed') === 'false';
-    return { subscription, subscriptionList, subscriptionSwitch, subscriptionActions, subscriptionEdit, logs, home, warningVisible, cancelRecoveryVisible, fullExplainsProtection, selectedShowsChecklist, bypassShowsOnlyExclusions, xhttpSupported, serverLatency, serversInSubscriptionOrder, keyboardAccessibleServers, powerStartsEnabled, powerConnected, powerStopsImmediately, powerDisconnected };
+    const speedSelectionClearedOnSubscriptionSwitch = !document.querySelector('.speed-server-checkbox:checked')
+      && !document.querySelector('.server-speed-summary');
+    return { subscription, subscriptionList, subscriptionSwitch, subscriptionActions, subscriptionEdit, logs, home, warningVisible, cancelRecoveryVisible, fullExplainsProtection, selectedShowsChecklist, bypassShowsOnlyExclusions, xhttpSupported, serverLatency, serversSortedByLatency, keyboardAccessibleServers, powerStartsEnabled, powerConnected, powerStopsImmediately, powerDisconnected, speedSelectionClearedOnSubscriptionSwitch };
   })()`);
   if (Object.values(checks).some((value) => !value)) {
     throw new Error(`UI smoke check failed: ${JSON.stringify(checks)}`);
@@ -176,6 +264,9 @@ app.whenReady().then(async () => {
     if(document.getElementById('ipv6Policy').value!=='tunnel'||document.getElementById('killSwitch').value!=='session')return false;
     document.getElementById('diagnoseNetworkButton').click();await new Promise(resolve=>setTimeout(resolve,20));
     if(!document.getElementById('networkDiagnostics').textContent.includes('DNS'))return false;
+    document.getElementById('leakTestButton').click();await new Promise(resolve=>setTimeout(resolve,20));
+    const leakTest=document.getElementById('leakTestResult').textContent;
+    if(!['IPv4','IPv6','DNS'].every(label=>leakTest.includes(label)))return false;
     document.querySelector('[data-page="subscription"]').click();document.getElementById('importQrButton').click();
     await new Promise(resolve=>setTimeout(resolve,20));
     if(document.getElementById('subscriptionUrl').value!=='https://example.com/qr')return false;
@@ -193,7 +284,77 @@ app.whenReady().then(async () => {
   await window.webContents.executeJavaScript(`document.getElementById('saveRoutingButton').scrollIntoView({block:'end'})`);
   await new Promise(resolve=>setTimeout(resolve,100));
   fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'protection-preview.png'), (await window.webContents.capturePage()).toPNG());
-  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'ui-smoke-result.json'), JSON.stringify({checks,routingWorks,retryUi,organizationUi,protectionUi}));
+  await window.webContents.executeJavaScript("document.querySelector('[data-page=logs]').click()");
+  for (const [width, height] of [[1160, 760], [980, 640]]) {
+    window.setContentSize(width, height);
+    const journalUi = await window.webContents.executeJavaScript(`(async () => {
+      await new Promise(resolve => setTimeout(resolve, 70));
+      const page = document.getElementById('logsPage');
+      const chart = document.getElementById('journalTimeline');
+      const peak = chart.querySelectorAll('.journal-minute')[11];
+      const events = document.getElementById('journalEvents');
+      events.open = true;
+      const table = document.getElementById('journalApplications');
+      const active = document.getElementById('activeConnectionsList');
+      const blocks = document.getElementById('journalBlocks');
+      blocks.open = true;
+      if (active.hidden || !active.textContent.includes('[2001:db8::1]:443')
+        || active.querySelector('[data-route="vpn"]')?.textContent !== 'Через VPN'
+        || active.querySelector('[data-route="direct"]')?.textContent !== 'Напрямую'
+        || blocks.hidden || !blocks.textContent.includes('Browser.exe · TCP')) return false;
+      const preview = document.getElementById('routePreviewResult');
+      const address = document.getElementById('routePreviewAddress');
+      const form = document.getElementById('routePreviewForm');
+      document.getElementById('routePreviewDestination').value = 'direct.example';
+      address.value = '';
+      form.requestSubmit();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      if (!preview.textContent.includes('Предварительно') || !preview.textContent.includes('Укажите IP')) return false;
+      address.value = '192.0.2.1';
+      form.requestSubmit();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      if (preview.textContent !== 'Напрямую · Правило сайта №8.') return false;
+      const outage = document.querySelector('.journal-outage-segment');
+      const initial = chart.children.length === 15 && peak?.querySelector('[data-events]')
+        && peak.querySelector('.journal-minute-fill').getBoundingClientRect().height > 0
+        && document.getElementById('journalActivityTotal').textContent === '3'
+        && document.getElementById('journalVpnTotal').textContent === '1'
+        && document.getElementById('journalOutageDuration').textContent === '30 с'
+        && outage?.getBoundingClientRect().width > 0
+        && events.querySelector('time') && events.textContent.includes('Проверка HTTPS не прошла')
+        && !table.hidden && table.rows.length === 3 && table.textContent.includes('Приложение неизвестно')
+        && page.scrollWidth <= page.clientWidth + 1 && table.getBoundingClientRect().width <= page.clientWidth;
+      if (!initial) return false;
+      const filter = document.getElementById('journalFailureFilter');
+      filter.value = 'refused';
+      filter.dispatchEvent(new Event('change'));
+      await new Promise(resolve => setTimeout(resolve, 70));
+      if (!table.hidden || document.getElementById('journalActivityTotal').textContent !== '0'
+        || document.getElementById('journalOutageDuration').textContent !== '30 с') return false;
+      const period = document.getElementById('journalPeriod');
+      period.value = '1440';
+      period.dispatchEvent(new Event('change'));
+      await new Promise(resolve => setTimeout(resolve, 70));
+      if (chart.children.length !== 24 || !table.hidden || page.scrollWidth > page.clientWidth + 1) return false;
+      document.getElementById('exportJournalActivityButton').click();
+      await new Promise(resolve => setTimeout(resolve, 20));
+      if (document.getElementById('journalActivityExportStatus').textContent !== 'Сводка сохранена.') return false;
+      filter.value = 'all';
+      filter.dispatchEvent(new Event('change'));
+      period.value = '15';
+      period.dispatchEvent(new Event('change'));
+      await new Promise(resolve => setTimeout(resolve, 70));
+      return !table.hidden && chart.children.length === 15;
+    })()`);
+    if (!journalUi) throw new Error('Journal activity UI failed at ' + width + ' × ' + height);
+  }
+  window.webContents.invalidate();
+  await new Promise(resolve => setTimeout(resolve, 150));
+  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'journal-preview.png'), (await window.webContents.capturePage()).toPNG());
+  await window.webContents.executeJavaScript("document.querySelector('.route-preview').scrollIntoView({block:'start'})");
+  await new Promise(resolve => setTimeout(resolve, 70));
+  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'route-preview.png'), (await window.webContents.capturePage()).toPNG());
+  fs.writeFileSync(path.join(__dirname, '..', 'diagnostics', 'ui', 'ui-smoke-result.json'), JSON.stringify({checks,favoritesWork,routingWorks,retryUi,organizationUi,protectionUi,journalUi:true}));
   app.quit();
 }).catch(error => {
   fs.mkdirSync(path.join(__dirname, '..', 'diagnostics', 'ui'), { recursive: true });

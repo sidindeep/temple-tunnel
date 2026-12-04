@@ -1,0 +1,11 @@
+{
+  "repositoryUrl": "https://github.com/sidindeep/temple-tunnel",
+  "assetOrigins": [
+    "https://release-assets.githubusercontent.com",
+    "https://objects.githubusercontent.com"
+  ],
+  "preview": {
+    "manifestUrl": "https://raw.githubusercontent.com/sidindeep/temple-tunnel/service-preview-updates/update.json",
+    "tagPrefix": "service-preview-v"
+  }
+}

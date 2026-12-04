@@ -1,7 +1,6 @@
 # Project Memory
 
-Windows GUI/service ownership and migration: [specification](specs/windows-service.md)
-and [architecture migrations](architecture-migrations.md).
+Speed testing contract: [specs/speed-measurement.md](specs/speed-measurement.md).
 
 This folder stores implementation-driving project knowledge for AI agents.
 
@@ -342,6 +341,14 @@ Avoid folders such as `evidence/`, `photos/`, `outputs/`, `runs/`, `exports/`,
 or `builds/` inside project memory unless the project has explicitly defined
 them as small, reviewable manifests rather than raw artifact storage.
 
+## Правила работы с проектом
+
+- [Разрешения и проверка](specs/authorization-and-verification.md)
+- [Завершение работы в Git](specs/git-finish.md)
+- [Проверка результата](specs/task-completion-review.md)
+- [Интеграция GI с OpenCode](specs/integration-contracts/opencode-gi-lifecycle.md)
+- [Маршрутизация Unity MCP](specs/integration-contracts/unity-mcp-routing.md)
+
 ## Task Planning
 
 For analysis, refactoring, migration, or multi-step implementation tasks, keep a
@@ -358,15 +365,6 @@ Include:
 Update progress as meaningful steps complete. Keep plans task-relevant and avoid
 full diffs, large logs, generated outputs, secrets, credentials, or private
 production data.
-
-## GI Contracts
-
-- [Task completion review](specs/task-completion-review.md) is enabled by default.
-  Its preference lives in [verification-preferences.json](verification-preferences.json).
-- [Authorization and verification](specs/authorization-and-verification.md)
-- [Git finish](specs/git-finish.md)
-- [OpenCode lifecycle](specs/integration-contracts/opencode-gi-lifecycle.md)
-- [Unity MCP routing](specs/integration-contracts/unity-mcp-routing.md)
 
 ## Rule
 

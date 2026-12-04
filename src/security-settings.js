@@ -4,5 +4,6 @@ function choice(value, values, label) {
 }
 const normalizeKillSwitch = value => choice(value, ['off', 'session', 'always'], 'Kill switch');
 const normalizeIpv6 = value => choice(value, ['block', 'tunnel'], 'IPv6');
-const normalizeDnsPolicy = value => choice(value, ['routing', 'vpn'], 'DNS');
-module.exports = { normalizeKillSwitch, normalizeIpv6, normalizeDnsPolicy };
+const defaultDnsPolicy = 'vpn';
+const normalizeDnsPolicy = (value = defaultDnsPolicy) => choice(value, ['routing', 'vpn'], 'DNS');
+module.exports = { defaultDnsPolicy, normalizeKillSwitch, normalizeIpv6, normalizeDnsPolicy };
