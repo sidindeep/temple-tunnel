@@ -80,6 +80,15 @@
 
 - Fix the cause at the contract owner. Document bypasses and get approval
   when they change an agreed contract.
+- Before changing a database schema, persisted format, API, DTO, or provider
+  protocol, verify names, types, requiredness, defaults, and meaning against
+  the authoritative schema, migrations, or specification. Explain effects on
+  affected clients, stored records, and pricing or billing. Obtain explicit
+  project-owner approval for the specific change, including new optional fields
+  or routes. An authorized fix may restore a mapping within the existing contract.
+- For SQL changes, execute the affected project scenario against an isolated
+  database with the schema built from project migrations, or its authoritative
+  schema setup. Require this check before deploying changes to critical paths.
 - Keep changeable policy in its authoritative contract. Use its documented
   behavior for missing or invalid data. Before completion, check those cases
   when relevant and reject silent hard-coded fallbacks.

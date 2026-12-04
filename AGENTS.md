@@ -40,7 +40,8 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 - Before implementation, fixes, or refactoring, load modules 04, 06, and 15;
   follow the mechanism gate in `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`:
   trace the scenario, correct causes at the contract owner, and justify bypasses.
-  Apply the mandatory code-change gate in `patterns/AGENTS_RUNTIME/03-rule-precedence.md`.
+  Apply the mandatory gate in `patterns/AGENTS_RUNTIME/03-rule-precedence.md`
+  for contract approval and SQL checks.
 - Verify the active project root and target identity before writes. Treat this
   root as the normal filesystem boundary; exact external paths and actions need
   explicit authorization. Preserve unrelated dirty changes.
