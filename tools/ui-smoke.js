@@ -127,7 +127,7 @@ app.whenReady().then(async () => {
     const logs = clickPage('logs');
     const home = clickPage('home');
     const warningVisible = !document.getElementById('warningBanner').hidden
-      && document.getElementById('warningBanner').textContent.includes('2 секунды');
+      && document.getElementById('warningText').textContent === 'Сервер недоступен. Пробуем резервный сервер.';
     const cancelRecoveryVisible = !document.getElementById('cancelReconnectButton').hidden;
     document.querySelector('[data-mode="full"]').click();
     await new Promise((resolve) => setTimeout(resolve, 20));

@@ -151,10 +151,9 @@ contextBridge.exposeInMainWorld('temple', {
     }
     return mockState;
   },
-  toggleTunnel: async () => {
-    const active = ['connecting', 'connected', 'reconnecting', 'disconnecting'].includes(mockState.status);
+  setTunnelEnabled: async (enabled) => {
     await new Promise((resolve) => setTimeout(resolve, 10));
-    mockState = { ...mockState, status: active ? 'disconnected' : 'connected', error: '' };
+    mockState = { ...mockState, status: enabled ? 'connected' : 'disconnected', error: '', warning: '', recovering: false };
     return mockState;
   },
   openLogs: async () => '',
