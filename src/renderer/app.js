@@ -250,6 +250,62 @@ function latencyView(server) {
   return { label: 'Не удалось измерить', className: 'server-latency unavailable' };
 }
 
+const countryAliases = { UK: 'gb', USA: 'us' };
+const countryNames = new Map();
+for (const locale of ['en', 'ru']) {
+  const names = new Intl.DisplayNames(locale, { type: 'region', fallback: 'none' });
+  for (const first of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+    for (const second of 'ABCDEFGHIJKLMNOPQRSTUVWXYZ') {
+      const code = first + second;
+      const name = names.of(code);
+      if (name) countryNames.set(name.toLowerCase(), countryAliases[code] || code.toLowerCase());
+    }
+  }
+}
+
+function countryFlagCode(name) {
+  const emoji = name.match(/[\u{1F1E6}-\u{1F1FF}]{2}/u)?.[0];
+  if (emoji) {
+    const code = Array.from(emoji, letter => String.fromCharCode(letter.codePointAt(0) - 0x1F1E6 + 65)).join('');
+    return countryAliases[code] || code.toLowerCase();
+  }
+
+  const prefix = name.trimStart();
+  const code = prefix.match(/^\[?([A-Z]{2,3})(?![\p{L}\p{N}])/u)?.[1];
+  if (code) {
+    const country = countryAliases[code] || (code.length === 2 ? code.toLowerCase() : '');
+    if (country) return country;
+  }
+
+  const words = prefix.match(/^[\p{L}-]+(?: +[\p{L}-]+)*/u)?.[0].toLowerCase().split(/ +/) || [];
+  while (words.length) {
+    const country = countryNames.get(words.join(' '));
+    if (country) return country;
+    words.pop();
+  }
+  return '';
+}
+
+function renderServerIcon(icon, server) {
+  const fallback = server ? (server.security === 'reality' ? 'R' : 'V') : '◌';
+  const code = server ? countryFlagCode(server.name) : '';
+  const key = `${code}:${fallback}`;
+  if (icon.dataset.iconKey === key) return;
+  icon.dataset.iconKey = key;
+  icon.setAttribute('aria-hidden', 'true');
+  icon.textContent = fallback;
+  if (!code) return;
+
+  const flag = document.createElement('img');
+  flag.className = 'country-flag';
+  flag.alt = '';
+  flag.addEventListener('error', () => {
+    if (flag.parentNode === icon) icon.textContent = fallback;
+  });
+  flag.src = `flags/${code}.svg`;
+  icon.replaceChildren(flag);
+}
+
 function renderServers(servers, selectedId, list) {
   const showFavorites = list === elements.serverList;
   const focused = document.activeElement;
@@ -275,7 +331,9 @@ function renderServers(servers, selectedId, list) {
     entry.append(checkbox);
     const row = textNode('button', `server-row${server.id === selectedId ? ' selected' : ''}${server.supported ? '' : ' unsupported'}`, '');
     row.type = 'button';
-    row.append(textNode('div', 'server-dot', server.security === 'reality' ? 'R' : 'V'));
+    const serverIcon = textNode('div', 'server-dot', '');
+    renderServerIcon(serverIcon, server);
+    row.append(serverIcon);
     const copy = textNode('div', 'server-copy', '');
     copy.append(textNode('strong', '', server.name));
     const details = `${server.transport.toUpperCase()} · ${server.security.toUpperCase()} · ${server.host}:${server.port}`;
@@ -840,6 +898,7 @@ function renderStatus(state) {
     button.setAttribute('aria-pressed', String(state.status === 'connected'));
   }
   document.getElementById('homeConnectionStatus').textContent = labels[state.status] || state.status;
+  document.getElementById('serviceStartButton').hidden = !state.canStartService;
   const hint = document.getElementById('homeConnectionHint');
   hint.hidden = !cannotConnect;
   hint.textContent = cannotConnect ? powerLabel : '';
@@ -1059,6 +1118,7 @@ elements.refreshSubscriptionButton.addEventListener('click', async () => {
     updateSubscriptionControls();
   }
 });
+document.getElementById('serviceStartButton').addEventListener('click', () => run(() => window.temple.startService()));
 elements.powerButton.addEventListener('click', () => {
   if (!currentState) return;
   const active = pendingPower?.enabled ?? (currentState.canReleaseServiceGuard

@@ -3,7 +3,7 @@ const { MAX_FRAME, VERSION, normalizeRequest } = require('./protocol');
 
 function createServiceClient(executable, serviceName = 'TempleTunnelService') {
   if (!/^TempleTunnelService(?:-[a-f0-9]{12})?$/.test(serviceName)) throw new Error('Invalid Windows service name.');
-  return async function request(command, details) {
+  async function request(command, details) {
     const body = normalizeRequest({ ...details, version: VERSION, command });
     const frame = JSON.stringify({ version: VERSION, ...body });
     if (Buffer.byteLength(frame) > MAX_FRAME) throw new RangeError('Windows service request is too large.');
@@ -27,7 +27,27 @@ function createServiceClient(executable, serviceName = 'TempleTunnelService') {
       child.stdin.on('error', () => {});
       child.stdin.end(frame + '\n');
     });
+  }
+  function control(action, timeout) {
+    return new Promise((resolve, reject) => {
+      execFile(executable, [action, serviceName], { encoding: 'utf8', windowsHide: true, timeout },
+        (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+    });
+  }
+  request.status = async () => {
+    const status = await control('status', 3500).catch(() => 'unavailable');
+    return ['stopped', 'starting', 'stopping', 'running', 'missing'].includes(status) ? status : 'unavailable';
   };
+  request.start = async () => {
+    try {
+      await control('start-elevated', 120000);
+    } catch (error) {
+      if (error.code === 2) return false;
+      throw new Error('Не удалось запустить службу Temple Tunnel.');
+    }
+    return true;
+  };
+  return request;
 }
 
 module.exports = { createServiceClient };

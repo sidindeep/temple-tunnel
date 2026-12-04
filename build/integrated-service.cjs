@@ -2,6 +2,7 @@ const { build } = require('../package.json');
 
 module.exports = {
   ...build,
+  win: { ...build.win, requestedExecutionLevel: 'asInvoker' },
   nsis: { ...build.nsis, include: 'build/integrated-service.nsh' },
   extraResources: [
     ...build.extraResources,

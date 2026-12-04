@@ -10,36 +10,37 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 
 ## Goal And Loading Contract
 
-- Derive a bounded goal and observable success criteria from request/context.
-  Ask only when missing information changes scope; continue independent authorized work.
-- This file alone is sufficient only for greetings and status-neutral replies.
-  Before concrete work, select the matching runtime modules.
-- For GI commands, run `tools/get-gi-context.ps1 -CommandText "<exact user command>"`
-  for staged update check, longest-prefix routing, and bounded retrieval.
-  Read `COMMANDS.md` directly only for help or command-index requests.
-- Run the staged update check on the session's first concrete task, even without
-  GI. Equal versions with no explicit skipped migrations mean `pending migrations: 0`;
-  do not read migration filenames/bodies, `CHANGELOG.md`, or `INDEX.md`. If accepted
-  source is newer, enumerate and apply pending accepted migrations; absent
-  `auto_apply_pending_migrations` means `true`. Skip only for explicit `false`
-  or a concrete blocker; report the pending count. Never inspect `updates/` at startup.
-- Treat “do/follow strictly by GI” and equivalents as strict compliance with all
-  loaded rules. Report a blocked operation precisely and continue independent
-  authorized work.
-- Before adding a clarification or approval gate, apply
-  `patterns/AGENTS_RUNTIME/03-rule-precedence.md` and existing authorization.
-- State-changing GI commands must not run from memory. If the context builder,
-  route manifest, resolver, or a mandatory routed file is missing, stop that
-  operation and name the missing path.
-- Broad or unclear work requires `01-purpose.md`, `03-rule-precedence.md`,
-  `06-tool-usage-and-token-economy.md`, and the most relevant task module.
-  Cross-topic work requires every matching module.
+- Define a bounded goal and success criteria. Clarify only material scope gaps.
+- Load matching runtime modules before concrete work. For broad or unclear
+  tasks, load modules 01, 03, 06 and every matching task module.
+- Pass exact GI commands to the context helper via `-CommandText`. Read
+  `COMMANDS.md` only for help. A missing context builder, resolver, route manifest,
+  or required file blocks state-changing GI commands. Report the exact path.
+- Check updates on the first concrete task. Equal versions without skips mean
+  zero pending; skip migration files, `CHANGELOG.md` and `INDEX.md`. Apply accepted
+  pending migrations automatically unless metadata explicitly opts out or a
+  concrete blocker exists. Missing `auto_apply_pending_migrations` defaults to
+  true; helper limits are no opt-out. Report blockers and the pending count.
+  Separate file installation from host activation per module 07. Skip `updates/`
+  at startup.
+- Strict GI requests require all loaded rules. Report blocked operations and
+  continue independent authorized work. Use module 03 before clarification or
+  approval gates. Load module 20 for Unity setup and live Editor verification.
+<!--gi-->
+- Verify the full task, report gaps, and agree material complexity first.
+- Active GI hooks load rules; successful checks are silent. Review before final.
+  Otherwise run `tools/get-gi-context.ps1` before work and `-Phase Complete`
+  before final. Apply its rules; load failure blocks completion.
+<!--/gi-->
 
 ## Core Safety And Boundaries
 
+- On Windows, run Git without opening a window or stealing focus. Follow
+  `patterns/AGENTS_RUNTIME/05-windows-command-policy.md`.
 - Before implementation, fixes, or refactoring, load modules 04, 06, and 15;
   follow the mechanism gate in `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`:
   trace the scenario, correct causes at the contract owner, and justify bypasses.
+  Apply the mandatory code-change gate in `patterns/AGENTS_RUNTIME/03-rule-precedence.md`.
 - Verify the active project root and target identity before writes. Treat this
   root as the normal filesystem boundary; exact external paths and actions need
   explicit authorization. Preserve unrelated dirty changes.
@@ -79,7 +80,7 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 - Build/install: `09-build-and-install.md`; memory operations: `09-project-memory-operations.md`
 - Private/missing context: `10-private-scope-and-missing-context.md`
 - Language: `11-language-preferences.md`; UI: `12-ui-and-focus.md`; progress: `13-progress-updates.md`
-- Updates: `14-update-intake.md`; verification: `15-verification.md`; Git: `16-git-policy.md`
+- Updates: `14-update-intake.md`; verification: `15-verification.md` and `15-final-review.md`; Git: `16-git-policy.md`
 - Roles: `17-agent-role-office.md`; product engineering: `18-startup-product-engineering.md`
 - Game modding: `19-game-modding.md`
 

@@ -55,6 +55,25 @@ namespace TempleTunnel {
                     WriteFrame(Console.OpenStandardOutput(), Utf8.GetBytes(Convert.ToBase64String(output)));
                     return 0;
                 }
+                if (args.Length == 1 && args[0] == "is-elevated") {
+                    using (var identity = WindowsIdentity.GetCurrent()) {
+                        Console.WriteLine(new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
+                            ? "yes" : "no");
+                    }
+                    return 0;
+                }
+                if (args.Length == 1 && args[0] == "launch-elevated-desktop") {
+                    string desktop = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory,
+                        @"..\..\Temple Tunnel.exe"));
+                    return RunElevated(desktop, "", false);
+                }
+                if (args.Length == 2 && Regex.IsMatch(args[1], @"\ATempleTunnelService(?:-[a-f0-9]{12})?\z")) {
+                    if (args[0] == "status") {
+                        Console.WriteLine(Native.QueryStatus(args[1]));
+                        return 0;
+                    }
+                    if (args[0] == "start-elevated") return StartElevated(args[1]);
+                }
                 if (args.Length != 3 || !Regex.IsMatch(args[1], @"\ATempleTunnelService(?:-[a-f0-9]{12})?\z")) return 64;
                 if (args[0] == "serve") {
                     if (!Regex.IsMatch(args[2], @"\AS-1-5-21-(?:[0-9]+-){3}[0-9]+\z")) return 64;
@@ -257,6 +276,29 @@ namespace TempleTunnel {
             stream.Flush();
         }
 
+        private static int StartElevated(string name) {
+            if (Native.QueryStatus(name) != "stopped") return 1;
+            return RunElevated(Path.Combine(Environment.SystemDirectory, "sc.exe"), "start " + name, true);
+        }
+
+        private static int RunElevated(string executable, string arguments, bool wait) {
+            var start = new ProcessStartInfo(executable, arguments) {
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden
+            };
+            try {
+                using (var process = Process.Start(start)) {
+                    if (!wait) return 0;
+                    if (!process.WaitForExit(20000)) return 1;
+                    return process.ExitCode == 0 ? 0 : 1;
+                }
+            } catch (Win32Exception error) {
+                if (error.NativeErrorCode == 1223) return 2; // UAC cancelled
+                throw;
+            }
+        }
+
         private static int Request(string name, string stdin) {
             if (stdin != "-") return 64;
             string stage = "input";
@@ -324,17 +366,37 @@ namespace TempleTunnel {
         }
 
         public static uint RunningServicePid(string name) {
+            ServiceStatus status = ReadStatus(name);
+            return status.State == 4 ? status.ProcessId : 0;
+        }
+
+        public static string QueryStatus(string name) {
+            switch (ReadStatus(name).State) {
+                case 0: return "missing";
+                case 1: return "stopped";
+                case 2: return "starting";
+                case 3: return "stopping";
+                case 4: return "running";
+                default: return "unavailable";
+            }
+        }
+
+        private static ServiceStatus ReadStatus(string name) {
             IntPtr scm = OpenSCManager(null, null, 1);
             if (scm == IntPtr.Zero) throw new Win32Exception();
             try {
                 IntPtr service = OpenService(scm, name, 4);
-                if (service == IntPtr.Zero) throw new Win32Exception();
+                if (service == IntPtr.Zero) {
+                    int error = Marshal.GetLastWin32Error();
+                    if (error == 1060) return new ServiceStatus(); // service absent
+                    throw new Win32Exception(error);
+                }
                 try {
                     ServiceStatus status;
                     int used;
                     if (!QueryServiceStatusEx(service, 0, out status, Marshal.SizeOf(typeof(ServiceStatus)), out used))
                         throw new Win32Exception();
-                    return status.State == 4 ? status.ProcessId : 0;
+                    return status;
                 } finally { CloseServiceHandle(service); }
             } finally { CloseServiceHandle(scm); }
         }

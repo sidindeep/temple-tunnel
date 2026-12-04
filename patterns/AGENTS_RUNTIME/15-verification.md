@@ -1,20 +1,46 @@
 ## Verification
 
+Apply the whole-task gate in `03-rule-precedence.md`.
+
+For full-scope work, reuse one inventory of affected areas and entry points.
+Record evidence, exclusions, findings, and blockers. For settings, include
+owners and runtime consumers. Keep unchecked or blocked areas open. Distinguish
+search coverage from verification of fixes.
+
 Choose checks by changed behavior, affected layers, risk, and the documented
 project contract. Complete required checks, including any explicitly requested
 full test or release workflow. Use the smallest sufficient set for other tasks.
 Do not add tests for reversible, low-impact edits when they only restate the
 implementation and protect no meaningful behavior.
 
-After relevant checks pass, broaden or repeat them only for a new change,
-failure, unresolved concern, or mandatory project gate. Do not rerun unchanged
-checks merely to gain confidence. Report unavailable checks as specific
-verification gaps and continue independent authorized work.
+Before a heavy run, verify the profile, scope, and likely resource use.
+Apply the mandatory authorization boundary. Use focused checks and report
+remaining gaps when a heavy run is outside the authorized scope.
+
+After relevant checks pass, repeat or broaden them only for a new change,
+failure, unresolved concern, or mandatory project gate. Respect the
+authorization boundary, report unavailable checks, and continue independent work.
 
 For behavior/architecture changes, check the pre-edit mechanism mapping, scenario
 result, invariants, and side effects under `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`.
 Reject undocumented bypasses and tests merely mirroring code. A restored final
 state does not prove intermediate effects safe; report live verification gaps.
+
+For an affected module boundary, inspect direct and indirect dependency and call paths.
+Verify through the normal entry point that success, failure, and fallback paths
+respect the contract and that any bypass stays within its documented scope.
+
+For consequential invariants, use controlled cases to show the check accepts a
+representative conforming case and detects a representative violation. Reuse
+existing evidence when sufficient and report verification gaps.
+
+For configurable behavior, inspect identifier-selected branches, embedded limits,
+defaults and mappings, and competing policies. Vary contract data to verify that
+the normal entry point uses the authoritative value. Check the documented outcomes
+for valid, missing and invalid data. Trace moved rules through old fallback paths.
+If target storage is unavailable, verify the prepared data package offline and
+report unapplied changes and pending live checks. Follow
+`patterns/CONFIGURATION_BOUNDARIES.md`.
 
 For documentation-only changes:
 

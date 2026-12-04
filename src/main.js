@@ -671,6 +671,7 @@ function publicState() {
     recovering: (serviceSession || tunnel).recovering(),
     retryAt: (serviceSession || tunnel).retryAt(),
     serviceMode: Boolean(serviceSession),
+    canStartService: serviceSession?.canStartService() || false,
     logs: state.logs.slice(-RECENT_LOG_LIMIT).map(formatLogEntry)
   };
 }
@@ -1074,7 +1075,31 @@ app.on('second-instance', () => {
   mainWindow.focus();
 });
 
+function needsStandardModeElevation() {
+  if (process.platform !== 'win32' || !app.isPackaged || serviceMode) return false;
+  return require('node:fs').existsSync(path.join(process.resourcesPath, 'bin', 'integrated-service-install.json'));
+}
+
+async function elevateStandardModeIfNeeded() {
+  if (!needsStandardModeElevation()) return false;
+  const helper = path.join(process.resourcesPath, 'bin', 'TempleTunnelService.exe');
+  const options = { encoding: 'utf8', windowsHide: true, timeout: 5000 };
+  try {
+    if (execFileSync(helper, ['is-elevated'], options).trim() === 'yes') return false;
+    app.releaseSingleInstanceLock();
+    await new Promise((resolve, reject) => {
+      execFile(helper, ['launch-elevated-desktop'], { windowsHide: true, timeout: 120000 },
+        error => error ? reject(error) : resolve());
+    });
+  } catch (error) {
+    if (error.code !== 2) dialog.showErrorBox('Temple Tunnel', 'Не удалось запустить обычный режим с правами администратора.');
+  }
+  app.exit(0);
+  return true;
+}
+
 app.whenReady().then(async () => {
+  if (hasSingleInstanceLock && await elevateStandardModeIfNeeded()) return;
   if (!hasSingleInstanceLock) return;
   await loadState();
   try {
@@ -1507,6 +1532,9 @@ app.whenReady().then(async () => {
       return publicState();
     }
     return editTunnelConfiguration(() => updateTunnelSettings(update))(_event);
+  });
+  ipcMain.handle('service:start', async event => {
+    if (event.sender === mainWindow?.webContents) await serviceSession?.startService();
   });
   ipcMain.handle('tunnel:toggle', async (event) => {
     if (serviceSession) {

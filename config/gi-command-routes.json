@@ -3,6 +3,12 @@
   "match_policy": "longest_alias_prefix",
   "routes": [
     {
+      "id": "task-verification",
+      "aliases": ["gi проверка", "ги проверка", "gi verification", "gi check"],
+      "contract": "Configure the task-completion result/link/fact review with an On/Off/Cancel chat checklist; persist only an explicit choice, preserve other preferences, and do not run project tests.",
+      "context_files": ["patterns/AGENTS_RUNTIME/15-final-review.md"]
+    },
+    {
       "id": "help",
       "aliases": [
         "gi help",
@@ -17,6 +23,12 @@
       "context_files": [
         "COMMANDS.md"
       ]
+    },
+    {
+      "id": "custom-integration",
+      "aliases": ["gi custom", "ги custom", "gi кастом", "ги кастом"],
+      "contract": "Resolve a registered API integration in the active project and prepare its documentation and credential references for the current chat.",
+      "context_files": ["patterns/API_KEY_SECRET_SAFETY.md"]
     },
     {
       "id": "error-fix",
@@ -401,7 +413,7 @@
         "gi пул",
         "ги пул"
       ],
-      "contract": "Perform only the requested Git finish or pull operation with compact status, scope, secret, and remote checks. Preserve the full requested command, including scope modifiers. For commit commands, explicit all-changes selection overrides active task scope; otherwise use explicit selection, then active task scope, then standalone repository scope including eligible current changes in a new chat. Push existing outgoing commits when no eligible selected changes need a new commit. Account for selected changes and report excluded paths; do not ask solely because chat history is absent. Do not start project-memory auditing, implementation, product testing, or runtime cleanup.",
+      "contract": "Perform only the requested Git finish or pull operation with compact status, scope, secret, and remote checks. Preserve the full requested command, including scope modifiers. For commit commands, explicit all-changes selection overrides active task scope; otherwise use explicit selection, then active task scope, then standalone repository scope including eligible current changes in a new chat. Push existing outgoing commits when no eligible selected changes need a new commit. Account for every selected path internally; report exclusions grouped by directory and reason with counts, naming individual paths for specific blockers or on request. Do not ask solely because chat history is absent. Do not start project-memory auditing, implementation, product testing, or runtime cleanup.",
       "context_files": [
         "patterns/AGENTS_RUNTIME/16-git-policy.md"
       ]

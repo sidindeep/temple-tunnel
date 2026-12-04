@@ -21,6 +21,8 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
   };
   let latest;
   let warning = '';
+  let serviceStatus;
+  let serviceStarting = false;
   let switchWarning = '';
   let pending;
   let closed = false;
@@ -39,6 +41,7 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     if (snapshot.status !== latest?.status || snapshot.serverId !== latest?.serverId) switchWarning = '';
     latest = snapshot;
     warning = '';
+    serviceStatus = 'running';
     state.status = snapshot.status;
     state.error = snapshot.status === 'error'
       ? failureText[snapshot.failure] || 'Служба Temple Tunnel не смогла подключиться к серверу VPN.'
@@ -77,7 +80,14 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     if (commandPending || closed) return Promise.resolve();
     if (!pending) pending = send('status').then(snapshot => {
       if (!commandPending) apply(snapshot);
-    }).catch(() => {}).finally(() => { pending = undefined; });
+    }).catch(async error => {
+      if (error.code !== 'SERVICE_UNAVAILABLE' || !request.status) return;
+      const status = await request.status();
+      if (!closed && serviceStatus !== status) {
+        serviceStatus = status;
+        pushState();
+      }
+    }).finally(() => { pending = undefined; });
     return pending;
   }
 
@@ -284,6 +294,18 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     recovering: () => Boolean(latest?.recovering),
     retryAt: () => latest?.retryAt || 0,
     warning: () => warning || switchWarning,
+    canStartService: () => serviceStatus === 'stopped' && !serviceStarting,
+    async startService() {
+      if (closed || serviceStatus !== 'stopped' || serviceStarting || !request.start) return;
+      serviceStarting = true;
+      pushState();
+      try {
+        if (await request.start()) await refresh();
+      } finally {
+        serviceStarting = false;
+        pushState();
+      }
+    },
     close() { closed = true; pingController?.abort(); }
   };
 }

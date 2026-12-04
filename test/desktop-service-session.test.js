@@ -2,6 +2,38 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { createDesktopServiceSession } = require('../src/windows-service/desktop-session');
 const initialServer = 'a'.repeat(24);
+
+test('only a stopped service offers startup and a cancelled prompt leaves it stopped', async () => {
+  let status = 'missing';
+  let cancel = true;
+  let starts = 0;
+  const state = { status: 'disconnected' };
+  const request = async command => {
+    assert.equal(command, 'status');
+    if (status !== 'running') throw Object.assign(new Error('unavailable'), { code: 'SERVICE_UNAVAILABLE' });
+    return { ok: true, result: { status: 'disconnected' } };
+  };
+  request.status = async () => status;
+  request.start = async () => {
+    starts++;
+    if (cancel) return false;
+    status = 'running';
+    return true;
+  };
+  const session = createDesktopServiceSession(request, { getState: () => state, pushState() {} });
+  await session.refresh();
+  assert.equal(session.canStartService(), false);
+  status = 'stopped';
+  await session.refresh();
+  assert.equal(session.canStartService(), true);
+  await session.startService();
+  assert.equal(session.canStartService(), true);
+  cancel = false;
+  await Promise.all([session.startService(), session.startService()]);
+  assert.equal(starts, 2);
+  assert.equal(session.canStartService(), false);
+  assert.equal(session.warning(), '');
+});
 const profile = id => ({ id, host: 'vpn.example', port: 443, transport: 'tcp', protocol: 'vless', security: 'none',
   uuid: '97c75d14-033c-42d7-a317-4bdb795ab25b' });
 

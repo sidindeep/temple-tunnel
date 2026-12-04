@@ -341,6 +341,14 @@ Avoid folders such as `evidence/`, `photos/`, `outputs/`, `runs/`, `exports/`,
 or `builds/` inside project memory unless the project has explicitly defined
 them as small, reviewable manifests rather than raw artifact storage.
 
+## Правила работы с проектом
+
+- [Разрешения и проверка](specs/authorization-and-verification.md)
+- [Завершение работы в Git](specs/git-finish.md)
+- [Проверка результата](specs/task-completion-review.md)
+- [Интеграция GI с OpenCode](specs/integration-contracts/opencode-gi-lifecycle.md)
+- [Маршрутизация Unity MCP](specs/integration-contracts/unity-mcp-routing.md)
+
 ## Task Planning
 
 For analysis, refactoring, migration, or multi-step implementation tasks, keep a

@@ -106,6 +106,23 @@ async function fixture(overrides = {}) {
   return { nodes, nav, calls, intervals, snapshot: () => state, update: patch => { state = { ...state, ...patch }; changed(state); } };
 }
 
+test('Home shows local country flags and offers service startup only while stopped', async () => {
+  let starts = 0;
+  const { nodes, update } = await fixture({ startService: async () => { starts++; } });
+  const children = nodes.get('homeServerList').children;
+  assert.equal(children[0].children[1].children[0].children[0].src, 'flags/fi.svg');
+  assert.equal(children[1].children[1].children[0].children[0].src, 'flags/de.svg');
+  assert.ok(fs.existsSync(path.join(__dirname, '../src/renderer/flags/fi.svg')));
+  const start = nodes.get('serviceStartButton');
+  assert.equal(start.hidden, true);
+  update({ canStartService: true });
+  assert.equal(start.hidden, false);
+  await start.click();
+  assert.equal(starts, 1);
+  update({ canStartService: false });
+  assert.equal(start.hidden, true);
+});
+
 test('connection log loads service diagnostics on navigation and refreshes only while visible', async () => {
   let requests = 0;
   const startup = '18:50:50  Запуск Temple Tunnel';

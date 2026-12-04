@@ -12,11 +12,30 @@ test('the in-place upgrade retains Temple Tunnel identity and can supply its own
   assert.equal(name, 'temple-tunnel');
   assert.equal(integrated.appId, build.appId);
   assert.equal(integrated.productName, build.productName);
+  assert.equal(integrated.win.requestedExecutionLevel, 'asInvoker');
+  assert.equal(build.win.requestedExecutionLevel, 'requireAdministrator');
   assert.equal(integrated.artifactName, build.artifactName);
   assert.equal(integrated.nsis.shortcutName, build.nsis.shortcutName);
   assert.equal(integrated.nsis.allowToChangeInstallationDirectory, build.nsis.allowToChangeInstallationDirectory);
   assert.notEqual(manifest.name, preview.name);
   assert.ok(integrated.extraResources.some(resource => resource.to === 'bin/integrated-service-install.json'));
+});
+
+test('the integrated executable elevates only in the standard Windows mode', () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main.js'), 'utf8');
+  const begin = source.indexOf('function needsStandardModeElevation()');
+  const end = source.indexOf('app.whenReady()', begin);
+  const check = (serviceMode, integrated, platform = 'win32') => vm.runInNewContext(
+    source.slice(begin, end) + 'needsStandardModeElevation()', {
+      process: { platform, resourcesPath: 'C:/App/resources' }, path,
+      app: { isPackaged: true }, serviceMode,
+      require: () => ({ existsSync: () => integrated })
+    }
+  );
+  assert.equal(check(false, true), true);
+  assert.equal(check(true, true), false);
+  assert.equal(check(false, false), false);
+  assert.equal(check(false, true, 'linux'), false);
 });
 
 test('the ordinary desktop uses the integrated service only after an explicit installer selection', () => {

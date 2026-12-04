@@ -2,6 +2,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('temple', {
   getState: () => ipcRenderer.invoke('state:get'),
+  startService: () => ipcRenderer.invoke('service:start'),
   startSpeedTest: (mode, serverIds) => ipcRenderer.invoke('speed:start', mode, serverIds),
   cancelSpeedTest: () => ipcRenderer.invoke('speed:cancel'),
   onSpeedProgress: callback => ipcRenderer.on('speed:progress', (_event, value) => callback(value)),
