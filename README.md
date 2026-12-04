@@ -338,7 +338,7 @@ DPAPI. Если при регистрации службы настроен пе
 x64 с Node.js 24 и Visual Studio Build Tools:
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\tools\build-service-preview.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\tools\build-service-preview.ps1
 ```
 
 Файл появляется в `artifacts/windows-service-preview`. Preview использует
@@ -396,7 +396,7 @@ node tools/sign-update.js artifacts/preview-release preview <версия> <ми
 Сборка обычного установщика с этим выбором:
 
 ```powershell
-npm run dist
+pnpm run dist
 ```
 
 Для доставки через кнопку «Проверить обновления» обычный клиент ожидает
@@ -411,14 +411,21 @@ npm run dist
 
 ## Сборка установщика
 
+Понадобятся Windows x64, PowerShell 7 (`pwsh`), подписанный OpenJS Foundation
+Node.js 24 x64, pnpm и Visual Studio Build Tools с инструментами C++ x64 и
+Windows SDK. Скрипт сборки службы использует компилятор из .NET Framework 4.x.
+Для сборки конкретной ревизии переключитесь на её Git-коммит перед установкой
+зависимостей. Эту сборку проверили с Node.js 24.14.1, pnpm 12.23.0 и PowerShell 7.6.5.
+
 ```powershell
-node --test
-pnpm run build:guard
-pnpm run build:core-host
-pnpm dist
+pnpm.cmd install --frozen-lockfile
+pnpm.cmd run dist
 ```
 
-Готовый установщик появится в `artifacts/windows/`.
+Готовый `Temple-Tunnel-Setup-<версия>.exe` появится в `artifacts/windows/`.
+Сборка использует ядра из Git и пересобирает хост службы и её помощник WFP.
+Чтобы пользоваться пунктом «Остановить службу» в трее, выберите режим службы
+Windows при установке.
 Логи проверок, пробы и снимки интерфейса хранятся отдельно в игнорируемой
 папке `diagnostics/`. Папка `artifacts/` предназначена для результатов сборок
 и локальных компонентов сборочного окружения, включая ключ Android-подписи.

@@ -10,7 +10,7 @@ Run commands from the project root. Sources: README.md and package.json.
 | Run desktop client | `pnpm start` |
 | Tests | `node --test` |
 | Unpacked application | `pnpm pack` |
-| Windows NSIS installer | `pnpm dist` |
+| Windows NSIS installer | `pnpm.cmd run dist` |
 | Packaged renderer smoke (synthetic data, no VPN connection) | `pnpm exec electron tools/ui-smoke.js --package-dir=artifacts/windows/win-unpacked` |
 | Build network guard | `pnpm run build:guard` |
 
@@ -18,9 +18,11 @@ Windows build output: `artifacts/windows/`. Android APKs are built under
 `android/app/build/outputs/apk/` and copied to `artifacts/android/` for release.
 Diagnostic output belongs in `diagnostics/`. The source packaging assets are in `build/`.
 
-The Windows installer build requires x64 Windows, OpenJS-signed Node.js 24,
-and Visual Studio C++ Build Tools. `pnpm dist` builds the optional Windows
-service and its WFP helper from the checked-out sources before packaging.
+The Windows installer build requires x64 Windows, PowerShell 7 (`pwsh`),
+OpenJS-signed Node.js 24 x64, the .NET Framework 4.x compiler, and Visual Studio
+C++ Build Tools with a Windows SDK. After `pnpm.cmd install --frozen-lockfile`,
+`pnpm.cmd run dist` builds the optional Windows service and its WFP helper from
+the checked-out sources before packaging.
 
 ### Signed online application releases
 
