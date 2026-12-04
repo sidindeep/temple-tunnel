@@ -91,21 +91,31 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     return pending;
   }
 
-  async function exclusive(action) {
+  async function runExclusive(action) {
     if (closed || commandPending) throw new Error('Дождитесь завершения текущей команды.');
     commandPending = true;
     let release;
     commandFinished = new Promise(resolve => { release = resolve; });
     try {
       await pending;
-      const current = await send('status');
-      apply(current);
-      return await action(current);
+      return await action();
     } finally {
       commandPending = false;
       commandFinished = undefined;
       release();
     }
+  }
+
+  function exclusive(action) {
+    return runExclusive(async () => {
+      const current = await send('status');
+      apply(current);
+      return action(current);
+    });
+  }
+
+  function canStopService() {
+    return !closed && !commandPending && !serviceStarting && serviceStatus === 'running' && Boolean(request.stop);
   }
 
   function change(action) {
@@ -295,8 +305,24 @@ function createDesktopServiceSession(request, { getState, getServers, pushState,
     retryAt: () => latest?.retryAt || 0,
     warning: () => warning || switchWarning,
     canStartService: () => serviceStatus === 'stopped' && !serviceStarting,
+    canStopService,
+    async stopService() {
+      if (!canStopService()) return;
+      await runExclusive(async () => {
+        if (!await request.stop()) return;
+        pingController?.abort();
+        latest = undefined;
+        serviceStatus = 'stopped';
+        warning = '';
+        switchWarning = '';
+        const state = getState();
+        state.status = 'disconnected';
+        state.error = '';
+        pushState();
+      });
+    },
     async startService() {
-      if (closed || serviceStatus !== 'stopped' || serviceStarting || !request.start) return;
+      if (closed || commandPending || serviceStatus !== 'stopped' || serviceStarting || !request.start) return;
       serviceStarting = true;
       pushState();
       try {

@@ -47,6 +47,15 @@ function createServiceClient(executable, serviceName = 'TempleTunnelService') {
     }
     return true;
   };
+  request.stop = async () => {
+    try {
+      await control('stop-elevated', 120000);
+    } catch (error) {
+      if (error.code === 2) return false;
+      throw new Error('Не удалось подтвердить остановку службы Temple Tunnel.');
+    }
+    return true;
+  };
   return request;
 }
 

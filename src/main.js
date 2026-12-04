@@ -1,4 +1,4 @@
-const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Notification, powerMonitor, nativeImage, net: electronNet } = require('electron');
+const { app, BrowserWindow, clipboard, dialog, ipcMain, safeStorage, shell, Notification, powerMonitor, nativeImage, Tray, Menu, net: electronNet } = require('electron');
 // This UI does not need GPU rendering. Avoid exercising unstable display drivers.
 // Must run before Electron becomes ready or creates any windows.
 app.disableHardwareAcceleration();
@@ -217,6 +217,7 @@ const serviceSession = serviceMode ? createDesktopServiceSession(createServiceCl
   installedService?.name || integratedService?.name || process.argv.find(argument => argument.startsWith('--windows-service-name='))?.split('=')[1]
 ), { getState: () => state, getServers: () => servers(), pushState: () => pushState(), notify: showConnectionNotice }) : undefined;
 let serviceStatusTimer;
+let tray;
 let localPowerAttempt;
 
 function scheduleServiceRefresh() {
@@ -1029,7 +1030,25 @@ function createWindow() {
   });
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', (event) => event.preventDefault());
+  mainWindow.on('minimize', () => { if (tray) mainWindow.hide(); });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+}
+
+function createServiceTray() {
+  const icon = app.isPackaged ? path.join(process.resourcesPath, 'tray.ico')
+    : path.join(__dirname, '..', 'build', 'icon.ico');
+  tray = new Tray(icon);
+  tray.setToolTip('Temple Tunnel');
+  tray.on('click', showMainWindow);
+  tray.on('right-click', () => tray.popUpContextMenu(Menu.buildFromTemplate([
+    { label: 'Открыть Temple Tunnel', click: showMainWindow },
+    { label: 'Остановить службу', enabled: serviceSession.canStopService(), click: async () => {
+      try { await serviceSession.stopService(); }
+      catch (error) { dialog.showErrorBox('Остановка службы Temple Tunnel', error.message); }
+    } },
+    { type: 'separator' },
+    { label: 'Выйти из приложения', click: () => app.quit() }
+  ])));
 }
 
 async function openProcessPicker() {
@@ -1068,12 +1087,13 @@ async function openProcessPicker() {
   }
 }
 
-app.on('second-instance', () => {
+function showMainWindow() {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
   mainWindow.show();
   mainWindow.focus();
-});
+}
+app.on('second-instance', showMainWindow);
 
 function needsStandardModeElevation() {
   if (process.platform !== 'win32' || !app.isPackaged || serviceMode) return false;
@@ -1626,6 +1646,7 @@ app.whenReady().then(async () => {
   subscriptionTimer = setInterval(() => void autoRefreshSubscription(), 60 * 60 * 1000);
   subscriptionTimer.unref?.();
   if (serviceSession) {
+    createServiceTray();
     scheduleServiceRefresh();
   } else {
     void refreshRussianRules();
@@ -1659,6 +1680,8 @@ app.on('before-quit', (event) => {
     return;
   }
   clearInterval(subscriptionTimer);
+  tray?.destroy();
+  tray = undefined;
   if (!serviceSession) tunnel.finishShutdown();
   if (logPushTimer) {
     clearTimeout(logPushTimer);

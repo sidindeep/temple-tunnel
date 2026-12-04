@@ -19,6 +19,31 @@ test('the in-place upgrade retains Temple Tunnel identity and can supply its own
   assert.equal(integrated.nsis.allowToChangeInstallationDirectory, build.nsis.allowToChangeInstallationDirectory);
   assert.notEqual(manifest.name, preview.name);
   assert.ok(integrated.extraResources.some(resource => resource.to === 'bin/integrated-service-install.json'));
+  assert.ok(integrated.extraResources.some(resource => resource.to === 'tray.ico' && resource.from === 'build/icon.ico'));
+});
+
+test('the tray menu dispatches stop through the desktop service session', async () => {
+  const source = fs.readFileSync(path.join(__dirname, '../src/main.js'), 'utf8');
+  const begin = source.indexOf('function createServiceTray()');
+  const end = source.indexOf('async function openProcessPicker()', begin);
+  let createMenu, items, running = true, stops = 0;
+  vm.runInNewContext(source.slice(begin, end) + 'createServiceTray()', {
+    path, __dirname, app: { isPackaged: false }, tray: undefined, showMainWindow() {},
+    Menu: { buildFromTemplate: template => template },
+    Tray: class {
+      setToolTip() {}
+      on(event, callback) { if (event === 'right-click') createMenu = callback; }
+      popUpContextMenu(template) { items = template; }
+    },
+    serviceSession: { canStopService: () => running, async stopService() { stops++; running = false; } }
+  });
+  createMenu();
+  const stop = items.find(item => item.label === 'Остановить службу');
+  assert.equal(stop.enabled, true);
+  await stop.click();
+  assert.equal(stops, 1);
+  createMenu();
+  assert.equal(items.find(item => item.label === 'Остановить службу').enabled, false);
 });
 
 test('the integrated executable elevates only in the standard Windows mode', () => {

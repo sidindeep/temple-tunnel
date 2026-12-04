@@ -3,6 +3,30 @@ const assert = require('node:assert/strict');
 const { createDesktopServiceSession } = require('../src/windows-service/desktop-session');
 const initialServer = 'a'.repeat(24);
 
+test('tray stop serializes service control and only changes the state after confirmed SCM stop', async () => {
+  const state = { status: 'disconnected' };
+  const request = async command => {
+    assert.equal(command, 'status');
+    return { ok: true, result: { status: 'connected' } };
+  };
+  request.stop = async () => false;
+  const session = createDesktopServiceSession(request, { getState: () => state, pushState() {} });
+  await session.refresh();
+  assert.equal(session.canStopService(), true);
+  await session.stopService();
+  assert.equal(state.status, 'connected');
+  request.stop = async () => { throw new Error('SCM refused'); };
+  await assert.rejects(session.stopService(), /SCM refused/);
+  assert.equal(state.status, 'connected');
+  let stops = 0;
+  request.stop = async () => { stops++; return true; };
+  await Promise.all([session.stopService(), session.stopService()]);
+  assert.equal(stops, 1);
+  assert.equal(state.status, 'disconnected');
+  assert.equal(session.canStopService(), false);
+  assert.equal(session.canStartService(), true);
+});
+
 test('only a stopped service offers startup and a cancelled prompt leaves it stopped', async () => {
   let status = 'missing';
   let cancel = true;

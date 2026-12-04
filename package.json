@@ -28,6 +28,10 @@
     ],
     "extraResources": [
       {
+        "from": "build/icon.ico",
+        "to": "tray.ico"
+      },
+      {
         "from": "vendor/core-host",
         "to": "bin",
         "filter": [

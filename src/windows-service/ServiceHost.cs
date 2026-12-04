@@ -73,6 +73,7 @@ namespace TempleTunnel {
                         return 0;
                     }
                     if (args[0] == "start-elevated") return StartElevated(args[1]);
+                    if (args[0] == "stop-elevated") return StopElevated(args[1]);
                 }
                 if (args.Length != 3 || !Regex.IsMatch(args[1], @"\ATempleTunnelService(?:-[a-f0-9]{12})?\z")) return 64;
                 if (args[0] == "serve") {
@@ -279,6 +280,19 @@ namespace TempleTunnel {
         private static int StartElevated(string name) {
             if (Native.QueryStatus(name) != "stopped") return 1;
             return RunElevated(Path.Combine(Environment.SystemDirectory, "sc.exe"), "start " + name, true);
+        }
+
+        private static int StopElevated(string name) {
+            string status = Native.QueryStatus(name);
+            if (status == "stopped") return 0;
+            if (status == "running") {
+                int result = RunElevated(Path.Combine(Environment.SystemDirectory, "sc.exe"), "stop " + name, true);
+                if (result != 0) return result;
+            } else if (status != "stopping") return 1;
+            using (var service = new ServiceController(name)) {
+                service.WaitForStatus(ServiceControllerStatus.Stopped, TimeSpan.FromSeconds(30));
+            }
+            return 0;
         }
 
         private static int RunElevated(string executable, string arguments, bool wait) {
