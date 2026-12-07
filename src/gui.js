@@ -100,6 +100,12 @@ function createWindow() {
   mainWindow.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   mainWindow.webContents.on('will-navigate', event => event.preventDefault());
   mainWindow.on('minimize', () => { if (tray) mainWindow.hide(); });
+  mainWindow.on('close', event => {
+    // before-quit clears the tray before Electron closes the window.
+    if (!tray) return;
+    event.preventDefault();
+    mainWindow.hide();
+  });
   mainWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
 }
 function showMainWindow() {

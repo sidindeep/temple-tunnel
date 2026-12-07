@@ -14,7 +14,11 @@ Run commands from the project root. Sources: README.md and package.json.
 | Build native service host | `pnpm run build:service` |
 | Build network guard | `pnpm run build:guard` |
 
-Windows build output: `artifacts/windows/`. Android APKs are built under
+For a new Windows build with product changes, bump the version in `package.json`
+and run `pnpm run dist` with the default output directory. The version in the
+installer filename distinguishes builds in `artifacts/windows/`.
+
+Android APKs are built under
 `android/app/build/outputs/apk/` and copied to `artifacts/android/` for release.
 Diagnostic output belongs in `diagnostics/`. The source packaging assets are in `build/`.
 

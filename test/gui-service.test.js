@@ -15,14 +15,22 @@ async function fixture(t, options = {}) {
   app.isPackaged = Boolean(options.updates);
   app.getPath = () => directory; app.getVersion = () => '0.15.0'; app.setAppUserModelId = () => {};
   app.whenReady = () => ({ then(callback) { startup = Promise.resolve().then(callback); return startup; } });
-  app.quit = () => app.emit('before-quit');
+  app.quit = () => {
+    app.emit('before-quit');
+    for (const window of windows) window.close();
+  };
   class Window extends EventEmitter {
     constructor(windowOptions) {
       super(); this.options = windowOptions; this.webContents = { mainFrame: {}, setWindowOpenHandler() {}, on() {},
         send: (event, state) => { if (event === 'state:changed') states.push(state); else options.events?.push(event); }, isDestroyed: () => false }; windows.push(this);
     }
-    isDestroyed() { return false; } loadFile() {} isMinimized() { return false; }
+    isDestroyed() { return Boolean(this.destroyed); } loadFile() {} isMinimized() { return false; }
     show() { this.hidden = false; } hide() { this.hidden = true; } focus() {}
+    close() {
+      let prevented = false;
+      this.emit('close', { preventDefault() { prevented = true; } });
+      if (!prevented) this.destroyed = true;
+    }
   }
   class FakeTray extends EventEmitter {
     constructor(icon) { super(); this.icon = icon; tray = this; }
@@ -61,9 +69,23 @@ async function fixture(t, options = {}) {
   return { app, client, calls, windows, handlers, tray, errors, states, getStopRequest: () => stopRequest,
     invoke: (method, ...args) => handlers.get(method)(event(), ...args), confirm: value => { confirmation = value; } };
 }
-test('closing GUI drops only its service connection and never disconnects VPN', async t => {
+test('closing the window hides it until reopened, and tray exit leaves VPN running', async t => {
   const h = await fixture(t); await h.invoke('state:get');
-  h.app.emit('window-all-closed'); assert.equal(h.client.closed, true);
+  const [window] = h.windows;
+
+  window.close();
+  assert.equal(window.hidden, true);
+  assert.equal(window.isDestroyed(), false);
+  assert.equal(h.tray.destroyed, undefined);
+  assert.equal(h.client.closed, undefined);
+
+  h.tray.emit('click');
+  assert.equal(window.hidden, false);
+
+  window.close();
+  h.tray.items.find(item => item.label === 'Выйти из приложения').click();
+  assert.equal(window.isDestroyed(), true);
+  assert.equal(h.client.closed, true);
   assert.equal(h.tray.destroyed, true);
   assert.deepEqual(h.calls.map(call => call.method), ['state:get']);
 });
@@ -141,6 +163,7 @@ test('online update downloads only after confirmation and records Windows launch
   h.confirm(0);
   assert.equal(await h.invoke('update:check'), 'Установщик запущен.');
   assert.deepEqual(events, ['manifest', 'manifest', 'update:status', 'download', 'record', 'windows']);
+  assert.equal(h.windows[0].isDestroyed(), true);
 });
 function diagnosticsOptions(results) {
   return {

@@ -18,7 +18,7 @@ function Get-VersionFromFile {
         return $null
     }
 
-    $match = Select-String -Path $VersionFile -Pattern '`([0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]+)?)`' | Select-Object -First 1
+    $match = Select-String -LiteralPath $VersionFile -Pattern '`([0-9]{4}\.[0-9]{2}\.[0-9]{2}(?:\.[0-9]+)?)`' | Select-Object -First 1
     if ($match -and $match.Matches.Count -gt 0) {
         return $match.Matches[0].Groups[1].Value
     }
@@ -26,7 +26,7 @@ function Get-VersionFromFile {
     return $null
 }
 
-function Test-UsablePath {
+function Test-SharedLibraryRoot {
     param([string]$Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -34,7 +34,10 @@ function Test-UsablePath {
     }
 
     try {
-        return Test-Path -LiteralPath $Path
+        return (
+            (Test-Path -LiteralPath (Join-Path $Path 'VERSION.md') -PathType Leaf) -and
+            (Test-Path -LiteralPath (Join-Path $Path 'templates/check-instruction-kit-updates.template.ps1') -PathType Leaf)
+        )
     }
     catch {
         return $false
@@ -50,22 +53,59 @@ function Get-DefaultSourceCachePath {
 }
 
 function Resolve-SourceRepo {
-    param(
-        [object]$Kit,
-        [string]$ExplicitRepo
-    )
+    param([object]$Kit)
 
-    if (-not [string]::IsNullOrWhiteSpace($ExplicitRepo)) {
-        return [string]$ExplicitRepo
-    }
-    if (($Kit.PSObject.Properties.Name -contains 'update_check') -and $Kit.update_check -and ($Kit.update_check.PSObject.Properties.Name -contains "source_repo") -and $Kit.update_check.source_repo) {
-        return [string]$Kit.update_check.source_repo
-    }
     if (($Kit.PSObject.Properties.Name -contains "source") -and $Kit.source -and ([string]$Kit.source -match '\.git$|^https://github\.com/')) {
         return [string]$Kit.source
     }
 
     return "https://github.com/Dimosfil/general-instructions.git"
+}
+
+function Invoke-SourceGit {
+    param([string]$Operation, [string[]]$Arguments)
+
+    $gitPath = (Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    if ($env:OS -eq 'Windows_NT' -and $gitPath -notmatch '[\\/](mingw64|mingw32|clangarm64)[\\/]bin[\\/]git\.exe$') {
+        $gitRoot = Split-Path -Parent (Split-Path -Parent $gitPath)
+        $gitPath = @('mingw64', 'mingw32', 'clangarm64') |
+            ForEach-Object { Join-Path $gitRoot "$_/bin/git.exe" } |
+            Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } |
+            Select-Object -First 1
+        if (-not $gitPath) { throw 'Windowless Git executable not found for the instruction source check.' }
+    }
+
+    $start = [System.Diagnostics.ProcessStartInfo]::new($gitPath)
+    $start.WorkingDirectory = (Get-Location).ProviderPath
+    $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
+    $start.RedirectStandardOutput = $true
+    $start.RedirectStandardError = $true
+    $start.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    $start.EnvironmentVariables['GIT_ASKPASS'] = ''
+    $start.EnvironmentVariables['GCM_INTERACTIVE'] = 'Never'
+    $nullDevice = if ($env:OS -eq 'Windows_NT') { 'NUL' } else { '/dev/null' }
+    $gitArguments = @('--no-pager', '-c', "core.hooksPath=$nullDevice", '-c', 'core.fsmonitor=false',
+        '-c', 'credential.helper=') + $Arguments
+    if ($start.PSObject.Properties.Name -contains 'ArgumentList') {
+        foreach ($argument in $gitArguments) { $start.ArgumentList.Add($argument) }
+    } else {
+        $start.Arguments = ($gitArguments | ForEach-Object {
+            '"' + ($_ -replace '(\\*)"', '$1$1\"' -replace '(\\+)$', '$1$1') + '"'
+        }) -join ' '
+    }
+
+    $process = [System.Diagnostics.Process]::Start($start)
+    try {
+        $output = $process.StandardOutput.ReadToEndAsync()
+        $errors = $process.StandardError.ReadToEndAsync()
+        $process.WaitForExit()
+        if ($process.ExitCode -ne 0) {
+            $detail = $errors.GetAwaiter().GetResult().Trim() -replace '(://)[^/\s]+@', '$1[redacted]@'
+            throw "$Operation failed (Git exit $($process.ExitCode)). $detail"
+        }
+        return $output.GetAwaiter().GetResult().Trim()
+    } finally { $process.Dispose() }
 }
 
 function Sync-SourceRepo {
@@ -78,17 +118,25 @@ function Sync-SourceRepo {
         $CachePath = Get-DefaultSourceCachePath
     }
 
-    if ((Test-Path -LiteralPath $CachePath) -and (Test-Path -LiteralPath (Join-Path $CachePath ".git"))) {
+    $CachePath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($CachePath)
+    if (Test-Path -LiteralPath (Join-Path $CachePath ".git") -PathType Container) {
+        if ((Invoke-SourceGit 'Read instruction cache origin' @('-C', $CachePath, 'remote', 'get-url', 'origin')) -cne $RepoUrl) {
+            throw "Instruction source cache origin differs from the configured repository: $CachePath"
+        }
+        if ((Invoke-SourceGit 'Read instruction cache branch' @('-C', $CachePath, 'branch', '--show-current')) -ne 'main' -or
+            (Invoke-SourceGit 'Check instruction cache worktree' @('-C', $CachePath, 'status', '--porcelain'))) {
+            throw "Instruction source cache must be on main with a clean worktree: $CachePath"
+        }
         Write-Detail "Refreshing shared instruction source repo at $CachePath"
-        git -C $CachePath fetch --quiet --depth 1 origin main
-        git -C $CachePath checkout --quiet main
-        git -C $CachePath reset --quiet --hard origin/main
+        $null = Invoke-SourceGit 'Fetch instruction source main' @('-C', $CachePath, 'fetch', '--quiet', 'origin', 'refs/heads/main')
+        $null = Invoke-SourceGit 'Fast-forward instruction source cache' @('-C', $CachePath, 'merge', '--quiet', '--ff-only', 'FETCH_HEAD')
+        $tips = (Invoke-SourceGit 'Verify fetched instruction source' @('-C', $CachePath, 'rev-parse', 'HEAD', 'FETCH_HEAD')) -split '\r?\n'
+        if ($tips[0] -ne $tips[1]) { throw "Instruction source cache HEAD differs from fetched main: $CachePath" }
         return $CachePath
     }
 
     if (Test-Path -LiteralPath $CachePath) {
-        Write-Host "Source cache path exists but is not a git checkout: $CachePath"
-        exit 1
+        throw "Source cache path exists but is not a git checkout: $CachePath"
     }
 
     $parent = Split-Path -Parent $CachePath
@@ -97,7 +145,7 @@ function Sync-SourceRepo {
     }
 
     Write-Detail "Cloning shared instruction source repo to $CachePath"
-    git clone --quiet --depth 1 --branch main $RepoUrl $CachePath
+    $null = Invoke-SourceGit 'Clone instruction source main' @('clone', '--quiet', '--depth', '1', '--branch', 'main', '--', $RepoUrl, $CachePath)
     return $CachePath
 }
 
@@ -106,35 +154,35 @@ function Resolve-SharedLibraryPath {
         [object]$Kit,
         [string]$ExplicitPath,
         [string]$ExplicitRepo,
-        [string]$CachePath
+        [string]$CachePath,
+        [string]$ProjectRoot
     )
 
-    $candidates = @()
     if (-not [string]::IsNullOrWhiteSpace($ExplicitPath)) {
-        $candidates += [string]$ExplicitPath
+        return $ExplicitPath
     }
-    if ((Test-Path -LiteralPath "VERSION.md") -and (Test-Path -LiteralPath "INDEX.md") -and (Test-Path -LiteralPath "migrations")) {
-        $candidates += "."
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitRepo)) {
+        return Sync-SourceRepo -RepoUrl $ExplicitRepo -CachePath $CachePath
     }
-    if ($env:GENERAL_INSTRUCTIONS_HOME) {
-        $candidates += [string]$env:GENERAL_INSTRUCTIONS_HOME
+    if (Test-SharedLibraryRoot $ProjectRoot) {
+        return $ProjectRoot
     }
-    if (($Kit.PSObject.Properties.Name -contains 'update_check') -and $Kit.update_check -and ($Kit.update_check.PSObject.Properties.Name -contains "shared_library_path") -and $Kit.update_check.shared_library_path) {
-        $candidates += [string]$Kit.update_check.shared_library_path
-    }
-
-    foreach ($candidate in ($candidates | Select-Object -Unique)) {
-        if (Test-UsablePath -Path $candidate) {
-            return $candidate
+    if ($Kit.PSObject.Properties.Name -contains 'update_check' -and $Kit.update_check) {
+        $options = $Kit.update_check.PSObject.Properties
+        if ($options['shared_library_path'] -and $options['shared_library_path'].Value) {
+            return [string]$options['shared_library_path'].Value
+        }
+        if ($options['source_repo'] -and $options['source_repo'].Value) {
+            return Sync-SourceRepo -RepoUrl ([string]$options['source_repo'].Value) -CachePath $CachePath
         }
     }
 
-    $repo = Resolve-SourceRepo -Kit $Kit -ExplicitRepo $ExplicitRepo
-    if ($repo) {
-        return Sync-SourceRepo -RepoUrl $repo -CachePath $CachePath
+    if ($env:GENERAL_INSTRUCTIONS_HOME -and (Test-SharedLibraryRoot $env:GENERAL_INSTRUCTIONS_HOME)) {
+        return $env:GENERAL_INSTRUCTIONS_HOME
     }
 
-    return $null
+    $repo = Resolve-SourceRepo -Kit $Kit
+    return Sync-SourceRepo -RepoUrl $repo -CachePath $CachePath
 }
 
 function Write-Detail {
@@ -200,24 +248,23 @@ if ($autoApply) {
     Write-Host "Automatic migration application: disabled (evidence: $InstructionKitPath update_check.auto_apply_pending_migrations=false)"
 }
 
-$sharedPath = Resolve-SharedLibraryPath -Kit $kit -ExplicitPath $SharedLibraryPath -ExplicitRepo $SourceRepo -CachePath $SourceCachePath
-
-if (-not $sharedPath) {
-    Write-Host "No usable shared instruction library path found."
-    Write-Host "Set update_check.source_repo, pass -SourceRepo, set GENERAL_INSTRUCTIONS_HOME, or pass -SharedLibraryPath."
-    exit 1
-}
+$projectRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Resolve-Path -LiteralPath $InstructionKitPath).Path))
+$sharedPath = Resolve-SharedLibraryPath -Kit $kit -ExplicitPath $SharedLibraryPath -ExplicitRepo $SourceRepo -CachePath $SourceCachePath -ProjectRoot $projectRoot
 
 $versionFile = Join-Path $sharedPath "VERSION.md"
 $migrationsPath = Join-Path $sharedPath "migrations"
 $latestVersion = Get-VersionFromFile -VersionFile $versionFile
-
-if (-not $latestVersion) {
-    Write-Host "Could not read shared instruction version from $versionFile."
-    exit 1
+$acceptedVersion = $null
+if (-not [version]::TryParse($latestVersion, [ref]$acceptedVersion)) {
+    throw "Could not read shared instruction version from $versionFile."
 }
 
-$installedVersion = [string]$kit.instruction_kit_version
+$installedVersionProperty = $kit.PSObject.Properties['instruction_kit_version']
+$installedVersion = if ($installedVersionProperty) { $installedVersionProperty.Value }
+$installedVersionValue = $null
+if ($installedVersion -isnot [string] -or -not [version]::TryParse($installedVersion, [ref]$installedVersionValue)) {
+    throw "Invalid or missing instruction_kit_version in $InstructionKitPath."
+}
 $legacyApplied = @()
 if (($kit.PSObject.Properties.Name -contains "applied_migrations") -and $kit.applied_migrations) {
     $legacyApplied = @($kit.applied_migrations | ForEach-Object { [string]$_ })
@@ -253,17 +300,7 @@ function Test-MigrationApplied {
 
 Write-Host "Instruction kit: installed=$installedVersion available=$latestVersion"
 
-$versionComparison = -1
-if ($installedVersion) {
-    try {
-        $versionComparison = ([version]$installedVersion).CompareTo([version]$latestVersion)
-    }
-    catch {
-        if ($installedVersion -eq $latestVersion) {
-            $versionComparison = 0
-        }
-    }
-}
+$versionComparison = $installedVersionValue.CompareTo($acceptedVersion)
 
 if ($versionComparison -eq 0 -and $skippedMigrations.Count -eq 0) {
     Write-Host "Pending instruction migrations: 0"

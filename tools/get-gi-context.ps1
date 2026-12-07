@@ -204,22 +204,27 @@ $updateBody = if ($SkipUpdateCheck) {
     "Instruction update check: skipped by caller"
 }
 elseif (-not (Test-Path -LiteralPath $metadataPath -PathType Leaf)) {
-    "Instruction update check: metadata missing at tools/project-memory/instruction-kit.json"
+    throw "Instruction update check failed. Metadata is missing at $metadataPath. Pending instruction migrations: unknown."
 }
 else {
     # The checker owns policy defaults, validation, evidence, and next action.
     # Do not duplicate its decision here or discard the application directive.
     & {
         $checkerPath = $checkerCandidates | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
-        if (-not $checkerPath) { throw "Instruction update checker is missing." }
+        if (-not $checkerPath) {
+            throw "Instruction update check failed. Checker is missing: $($checkerCandidates -join ', '). Pending instruction migrations: unknown."
+        }
         Push-Location $projectRoot
         try {
             $checkerItems = @(& $checkerPath -InstructionKitPath $metadataPath *>&1)
             $checkerExitCode = $LASTEXITCODE
         }
+        catch {
+            throw "Instruction update check failed. Pending instruction migrations: unknown.`n$($_.Exception.Message)"
+        }
         finally { Pop-Location }
         $checkerText = Convert-ItemsToText -Items $checkerItems
-        if ($checkerExitCode -ne 0) { throw "Instruction update check failed.`n$checkerText" }
+        if ($checkerExitCode -ne 0) { throw "Instruction update check failed. Pending instruction migrations: unknown.`n$checkerText" }
         $checkerText
     }
 }

@@ -9,8 +9,9 @@
   quiet staged GI instruction update check. For a GI command, prefer the
   project-local `tools/get-gi-context.ps1`; otherwise use
   `tools/check-instruction-kit-updates.ps1` when present so file reads do not
-  enter model context. Resolve the accepted shared-instruction source and
-  first compare only the installed version in
+  enter model context. Resolve the accepted shared-instruction source, never
+  substitute the consuming project as `GENERAL_INSTRUCTIONS_HOME`, and first
+  compare only the installed version in
   `tools/project-memory/instruction-kit.json` with accepted-source `VERSION.md`.
   If the versions are equal and there are no explicit skipped migrations,
   report `pending migrations: 0` and stop the update check without reading
@@ -33,6 +34,10 @@
   Keep the user-facing output to one compact status line or include it in the
   first substantive reply. That compact status must explicitly include the
   pending migration count, including `0` when no migrations are pending.
+- If source resolution, refresh, or version reading fails, report the failed
+  step and reason, with pending migration count unknown. Do not report a
+  successful `gi start` or read a stale cache as proof of the accepted version.
+  Continue independent authorized work under the installed rules.
 - Treat the update checker as policy evidence and a handoff to agent execution,
   not as the migration executor. When enabled and pending, read the listed
   accepted migrations, apply and verify their file changes, then record metadata
