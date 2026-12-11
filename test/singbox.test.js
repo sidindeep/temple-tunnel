@@ -229,6 +229,7 @@ test('all supported sing-box transport configs pass bundled validation', { skip:
         applications: [{ path: 'C:\\Apps\\Telegram.exe' }],
         healthPort: 23456 + index,
         directDns: '192.0.2.53', upstreamInterface: 'Ethernet',
+        tunIPv6Prefix: 'fdab:cdef:1234:5600',
         systemIPv6Disabled: index >= variants.length,
         ruleSetPaths
       })));

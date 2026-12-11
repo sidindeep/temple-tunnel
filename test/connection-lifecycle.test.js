@@ -934,6 +934,28 @@ test('routing changes rebuild TUN instead of reusing a stale group',async()=>{
   }finally{await h.dispose();}
 });
 
+test('independent tunnels use distinct IPv6 addresses and matching DNS peers', async t => {
+  const first = await harness();
+  t.after(() => first.dispose());
+  const second = await harness();
+  t.after(() => second.dispose());
+  const instances = [first, second];
+  for (const instance of instances) {
+    instance.context.runTunnelTest("state.mode='bypass'; state.dnsPolicy='routing'; state.bypassApplications=[{processName:'browser.exe'}]");
+  }
+  await Promise.all(instances.map(instance => instance.context.start()));
+
+  const addresses = instances.map(instance => instance.seen.tunAddresses.find(address => address.includes(':')));
+  assert.notEqual(addresses[0], addresses[1]);
+  for (const [index, instance] of instances.entries()) {
+    const ipv6 = addresses[index];
+    assert.match(ipv6, /^fd[0-9a-f]{2}(?::[0-9a-f]{4}){3}::1\/126$/);
+    const dnsRule = instance.seen.config.route.rules.find(rule => rule.inbound === 'tun-in' && rule.port === 53);
+    assert.equal(dnsRule.action, 'hijack-dns');
+    assert.ok(dnsRule.ip_cidr.includes(ipv6.replace(/::1\/126$/, '::2/128')));
+  }
+});
+
 test('DNS and domain settings rebuild the running tunnel and reject invalid edits before saving',async()=>{
   const h=await harness();
   try {

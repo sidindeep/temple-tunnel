@@ -1,5 +1,5 @@
 {
-  "instruction_kit_version": "2026.12.06.1",
+  "instruction_kit_version": "2026.12.10.2",
   "source": "https://github.com/Dimosfil/general-instructions.git",
   "installed_at": "2026-09-16T16:46:49.6032224+03:00",
   "config_service": {
@@ -123,9 +123,9 @@
   },
   "migration_state": {
     "schema_version": 2,
-    "applied_through": "2026.12.06.1__verify_shared_source_at_startup",
+    "applied_through": "2026.12.10.2__compact_startup_rules",
     "additional_applied_migrations": [],
     "skipped_migrations": []
   },
-  "last_update_check_at": "2026-12-07T16:55:21+03:00"
+  "last_update_check_at": "2026-12-11T17:23:05+03:00"
 }

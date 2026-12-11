@@ -1,6 +1,6 @@
 {
   "name": "temple-tunnel",
-  "version": "0.15.5",
+  "version": "0.15.6",
   "description": "Windows VLESS client with simple per-app tunneling",
   "main": "src/main.js",
   "author": "Local build",

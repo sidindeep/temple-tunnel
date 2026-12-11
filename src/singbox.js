@@ -164,7 +164,10 @@ function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPres
   };
 }
 
-function buildConfig({ server, applications, mode, russianSitesViaVpn = true, healthPort = 0, bridgePort = 0, tunAddress = '172.31.254.1/30', tunName = 'temple-tun', systemIPv6Disabled = false, systemIPv6Components, ruleSetPaths, customRouting, dnsPreset, ipv6Policy = 'block', dnsPolicy = defaultDnsPolicy, directDns, upstreamInterface, logBlockEvents = false }) {
+function buildConfig({ server, applications, mode, russianSitesViaVpn = true, healthPort = 0, bridgePort = 0,
+  tunAddress = '172.31.254.1/30', tunName = 'temple-tun', tunIPv6Prefix = 'fd7a:7465:6d70',
+  systemIPv6Disabled = false, systemIPv6Components, ruleSetPaths, customRouting, dnsPreset,
+  ipv6Policy = 'block', dnsPolicy = defaultDnsPolicy, directDns, upstreamInterface, logBlockEvents = false }) {
   if (!server) throw new Error('Сначала выберите сервер.');
   const normalizedApplications = Array.isArray(applications) ? applications : [];
   if (mode === 'selected' && applicationRules(normalizedApplications, {}).length === 0) {
@@ -187,7 +190,7 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
     const octets = tunAddress.split('/')[0].split('.').map(Number);
     octets[3] += 1;
     rules.push({ inbound: 'tun-in', ip_cidr: [`${octets.join('.')}/32`,
-      ...(!systemIPv6Disabled ? ['fd7a:7465:6d70::2/128'] : [])], port: 53, action: 'hijack-dns' });
+      ...(!systemIPv6Disabled ? [`${tunIPv6Prefix}::2/128`] : [])], port: 53, action: 'hijack-dns' });
   }
   if (mode === 'bypass') {
     rules.push(...applicationRules(normalizedApplications, { inbound: 'tun-in', action: 'route', outbound: 'direct' }));
@@ -230,7 +233,7 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
         type: 'tun',
         tag: 'tun-in',
         interface_name: tunName,
-        address: systemIPv6Disabled ? [tunAddress] : [tunAddress, 'fd7a:7465:6d70::1/126'],
+        address: systemIPv6Disabled ? [tunAddress] : [tunAddress, `${tunIPv6Prefix}::1/126`],
         mtu: 1500,
         auto_route: true,
         // Windows strict_route blocks DNS queries sent on other interfaces.

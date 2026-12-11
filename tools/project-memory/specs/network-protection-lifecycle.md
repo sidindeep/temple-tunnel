@@ -9,6 +9,13 @@ does not stop the tunnel or clear WFP. References to application exit in older
 verification history describe the pre-service client. Current lifetime and
 storage contract: [windows-service.md](windows-service.md).
 
+Since 0.15.6, `src/tunnel-controller.js` assigns a fresh local IPv6 prefix with
+each TUN name, so an active or closing adapter can keep its address while the
+next tunnel starts. `src/singbox.js` uses `::1/126` for the TUN and `::2/128`
+in the DNS hijack rule for the same prefix. When Windows has disabled IPv6,
+neither address is emitted. Regression checked on 2026-12-11 in
+`test/connection-lifecycle.test.js` and `test/singbox.test.js`.
+
 ## Invariants
 
 - A healthy running tunnel keeps the WFP permission for its exact active TUN

@@ -11,8 +11,8 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 ## Goal And Loading Contract
 
 - Define a bounded goal and success criteria. Clarify only material scope gaps.
-- Load matching runtime modules before concrete work. For broad or unclear
-  tasks, load modules 01, 03, 06 and every matching task module.
+- Choose the applicable rows in the task index before concrete work. Read the
+  relevant sections and reuse context already supplied by a hook or route.
 - Pass exact GI commands to the context helper via `-CommandText`. Read
   `COMMANDS.md` only for help. A missing context builder, resolver, route manifest,
   or required file blocks state-changing GI commands. Report the exact path.
@@ -37,8 +37,8 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 
 - On Windows, run Git without opening a window or stealing focus. Follow
   `patterns/AGENTS_RUNTIME/05-windows-command-policy.md`.
-- Before implementation, fixes, or refactoring, load modules 04, 06, and 15;
-  follow the mechanism gate in `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`:
+- For implementation, fixes, or refactoring, follow the mechanism gate in
+  `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`:
   trace the scenario, correct causes at the contract owner, and justify bypasses.
   Apply the contract approval and SQL verification requirements in the mandatory
   code-change gate in `patterns/AGENTS_RUNTIME/03-rule-precedence.md`.
@@ -66,24 +66,19 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
   operations, broad formatting churn, dependency replacement, data migration,
   public contract changes, or unrelated expansion.
 
-## Runtime Routing
+## Choose Context By Task
 
-- Purpose, RAG, memory, summaries, connected projects: `01-purpose.md`
-- Repository map: `02-repository-map.md`; precedence/scope: `03-rule-precedence.md`
-- Authoring, configuration, quality, inventories: `04-content-and-authoring.md`
-- Windows shell/networking: `05-windows-command-policy.md`
-- Token economy and info/stack/logic/refactor: `06-tool-usage-and-token-economy.md`
-- Startup/restore: `07-startup.md`; scope/evidence/cleanup: `07-scope-and-evidence.md`
-- Config: `08-config-service.md`; task manager: `08-task-manager.md`; sprints: `08-sprint.md`
-- Publication: `09-production.md`; deploy: `09-deploy-gateway.md`; FTP: `09-ftp.md`
-- Runtime/restart/defaults: `09-runtime-and-defaults.md`; tester: `09-testing.md`;
-  full-system tests: `09-full-testing.md`
-- Build/install: `09-build-and-install.md`; memory operations: `09-project-memory-operations.md`
-- Private/missing context: `10-private-scope-and-missing-context.md`
-- Language: `11-language-preferences.md`; UI: `12-ui-and-focus.md`; progress: `13-progress-updates.md`
-- Updates: `14-update-intake.md`; verification: `15-verification.md` and `15-final-review.md`; Git: `16-git-policy.md`
-- Roles: `17-agent-role-office.md`; product engineering: `18-startup-product-engineering.md`
-- Game modding: `19-game-modding.md`
+| Situation | Start here |
+| --- | --- |
+| Resume or locate project context | `07-startup.md`, `01-purpose.md` or `02-repository-map.md` and relevant project memory. |
+| Implement, fix, or refactor | The affected contract, Code-Change Gate in `03-rule-precedence.md`, and `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`. |
+| Author reusable content or manage context | `04-content-and-authoring.md` or `06-tool-usage-and-token-economy.md`. |
+| Test, verify, or finish | Project runbook and `09-testing.md`, `15-verification.md` or `15-final-review.md`. For full-system tests use `09-full-testing.md`. |
+| Build, install, run, deploy, publish or maintain memory | Choose the relevant `09-*.md` module. |
+| Configure or work with tasks and sprints | Choose the relevant `08-*.md` module. |
+| Windows, Git, scope or private data | `05-windows-command-policy.md`, `16-git-policy.md`, `07-scope-and-evidence.md` or `10-private-scope-and-missing-context.md`. |
+| Update instructions or use UI | `14-update-intake.md` or `12-ui-and-focus.md`. |
+| Communication, roles, product engineering, game modding or Unity | Choose the relevant `11-*.md`, `13-*.md` or `17-*.md` through `20-*.md` module. |
 
 All paths above are under `patterns/AGENTS_RUNTIME/`. The legacy combined 07/08/09
 files are compatibility indexes only and contain no operational rules.

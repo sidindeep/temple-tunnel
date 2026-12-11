@@ -1439,7 +1439,10 @@ function createTunnelController(state, host) {
       const tunAddress = chooseTunAddress();
       // Wintun may still be deleting the previous adapter after process exit.
       // Reusing its name can race Windows PnP and fail with already-exists/not-found.
-      const tunName = `temple-tun-${crypto.randomBytes(6).toString('hex')}`;
+      const tunId = crypto.randomBytes(6).toString('hex');
+      const tunName = `temple-tun-${tunId}`;
+      // Reusing the IPv6 prefix can also fail while another TUN still owns the address.
+      const tunIPv6Prefix = `fd${tunId.slice(0, 2)}:${tunId.slice(2, 6)}:${tunId.slice(6, 10)}:${tunId.slice(10)}00`;
       const systemIPv6 = await detectWindowsIPv6();
       assertTunnelOperation(operationId, automatic);
       stage(systemIPv6.status === 'read'
@@ -1459,6 +1462,7 @@ function createTunnelController(state, host) {
         bridgePort,
         tunAddress,
         tunName,
+        tunIPv6Prefix,
         systemIPv6Disabled: systemIPv6.disabled,
         systemIPv6Components: systemIPv6.components,
         ruleSetPaths,
