@@ -32,11 +32,13 @@ test('IPv6 is captured and rejected before direct LAN routes when disabled', () 
   assert.ok(reject >= 0 && reject < config.route.rules.findIndex(r => r.ip_is_private));
   assert.equal(config.dns.strategy,'ipv4_only');
 });
-test('IPv6 tunnel mode preserves routing and VPN-only DNS precedes direct rules', () => {
+test('IPv6 tunnel mode keeps explicit DNS exceptions with VPN as default', () => {
   const config = buildConfig({...base,ipv6Policy:'tunnel',dnsPolicy:'vpn',mode:'bypass',applications:[{name:'Game.exe'}],customRouting:{direct:['example.com']}});
   assert.equal(config.route.rules.some(r => r.ip_version === 6 && r.action === 'reject'),false);
   assert.equal(config.dns.final, 'dns-proxy');
-  assert.equal(config.dns.rules.some(r => r.domain_suffix?.includes('example.com')), false);
+  assert.equal(config.dns.rules.find(r => r.domain_suffix?.includes('example.com')).server, 'dns-direct');
+  assert.equal(config.dns.rules.find(r => r.process_path_regex).server, 'dns-direct');
+  assert.equal(config.inbounds[0].strict_route, true);
 });
 test('firewall requires absolute executable paths and keeps bypass exceptions explicit', () => {
   assert.throws(() => guardArguments({mode:'selected',selectedApplications:[{name:'Browser',path:''}]},[]),/EXE/);

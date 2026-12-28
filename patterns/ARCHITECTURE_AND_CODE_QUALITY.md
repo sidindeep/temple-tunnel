@@ -74,6 +74,46 @@ fixes, or refactoring; keep its depth proportional to the affected scenario.
   to match the new implementation or treat a final-state assertion as proof
   that intermediate side effects are safe. Report unverified live integrations.
 
+## Pilot And Independent Review
+
+Apply this to implementation, including ordinary requests to proceed with a
+plan. The implementer owns the decision to expand. A review-only assignment
+returns findings without editing or commissioning another review.
+
+1. Before editing, use the mapping above to link each affected plan constraint
+   to current source and a check. Identify who owns mutable policy and how a
+   caller observes it. Resolve conflicts at the owner before dependent edits.
+   Reassess risk when scope changes. A small, reversible, low-impact correction
+   needs only the normal focused check, without extra paperwork or delegation.
+2. Before repeating a new mechanism, implement one representative path. Derive
+   the expected outcome from the contract. Exercise a conforming case and a
+   counterexample through real components. For configurable policy change the
+   authoritative input in isolation and observe the consumer. Record outcomes,
+   side effects and gaps. Do not copy a failed or unverified decision.
+3. Require independent review for changes to architecture, business rules,
+   integrations or contracts, critical effects even in one line, and complex
+   or high-impact batches. Review the pilot before replication, or a single
+   change before handoff. Reuse evidence for unchanged mechanisms but check
+   new selection criteria, inputs and risks before applying another batch.
+4. Automatically assign a separate non-author agent where permitted. Provide
+   the original request, plan constraints, contract references, exact change
+   set and pilot evidence within scope. The reviewer independently traces
+   behavior, challenges assumptions and reports coverage, gaps and findings
+   against that revision. Include location, consequence and supporting rule,
+   contract or reproduction. A passing test that repeats the code is insufficient.
+5. Wait for explicit independent clearance on the current revision before
+   replication or handoff. A pending review leaves dependent work paused.
+   Critical defects (broken obligations or unsafe outcomes) and substantial
+   findings (duplicated policy or missing material checks) halt dependent work.
+   Recommendations alone do not. The implementer fixes the cause, reruns
+   affected checks and obtains independent confirmation on the revised path
+   and affected links before resuming. Invalidate stale approval if the
+   mechanism, contract or relevant assumptions change.
+6. If delegation is forbidden, unavailable or inconclusive, state the gap,
+   paused step and recovery option. Continue independent work. Self-review,
+   role switching and optional final-answer review cannot substitute for
+   this check. These instructions do not grant new tool permissions.
+
 ## Principles Across Paradigms
 
 - Apply separation of concerns and single responsibility to units that change

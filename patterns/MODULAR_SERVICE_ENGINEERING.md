@@ -76,6 +76,11 @@ unowned dependency for every module.
 
 ## Agent Work And Coordination
 
+- The accountable implementer initiates Pilot And Independent Review under
+  `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`. The reviewer must be a separate
+  non-author agent. Combining other roles does not satisfy this requirement.
+  Give the reviewer read-only responsibility and scoped verification access.
+  Keep fixes with the implementer and do not delegate recursively from review.
 - Give each agent a bounded goal, affected module(s), writable scope, relevant
   system map and contracts, expected checks, and a handoff format. Agents read
   only task-relevant neighboring passports and current source.

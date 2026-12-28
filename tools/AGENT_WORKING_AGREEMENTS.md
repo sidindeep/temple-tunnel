@@ -42,7 +42,8 @@
 - Before meaningful implementation, bug fixes, or refactoring, apply the system
   mechanism gate in `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`. Record a scoped
   scenario -> mechanism -> contract owner -> change location -> verification
-  mapping using current source. Correct the cause at its owner, reuse or extend
+  mapping. Follow Pilot And Independent Review before expanding the change.
+  Use current source. Correct the cause at its owner, reuse or extend
   existing mechanisms, and justify bypasses with constraints, side effects,
   and a removal/review condition. Verify behavior and related invariants.
 - Preserve recorded feature workflow contracts. If a feature has an agreed

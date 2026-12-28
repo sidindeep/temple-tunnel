@@ -126,6 +126,11 @@ function applicationRules(applications, destination) {
   ];
 }
 
+// Windows DNS Client may resolve names for any process through this shared host.
+function isSharedHost(app) {
+  return path.win32.basename(String(app.path?.trim() || app.processName || app.name || '').trim()).toLowerCase() === 'svchost.exe';
+}
+
 function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPreset, healthPort = 0, ipv6Policy = 'block', dnsPolicy = defaultDnsPolicy, directDns, upstreamInterface }) {
   const rules = [
     {
@@ -136,7 +141,11 @@ function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPres
   ];
   if (healthPort) rules.unshift({ inbound: 'dns-health-in', action: 'route', server: 'dns-proxy', disable_cache: true });
 
-  rules.push(...customRules(customRouting, true).filter(rule => dnsPolicy !== 'vpn' || rule.action === 'reject'));
+  // Match the TUN exception order, including queries to its DNS peer.
+  if (mode === 'bypass') {
+    rules.push(...applicationRules((applications || []).filter(app => !isSharedHost(app)), { action: 'route', server: 'dns-direct' }));
+  }
+  rules.push(...customRules(customRouting, true));
   if (dnsPolicy === 'routing' && useRussianBypass) {
     rules.push({ rule_set: 'geosite-category-ru', action: 'route', server: 'dns-direct' });
   }
@@ -145,8 +154,6 @@ function buildDns({ mode, applications, useRussianBypass, customRouting, dnsPres
     // Windows DNS Client sends system lookups from a shared service, not the
     // requesting EXE. Keep explicit domain exceptions above this fallback.
     rules.push({ process_name: ['svchost.exe'], action: 'route', server: 'dns-proxy' });
-  } else if (dnsPolicy === 'routing' && mode === 'bypass') {
-    rules.push(...applicationRules(applications, { action: 'route', server: 'dns-direct' }));
   }
 
   return {
@@ -182,9 +189,10 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
     rules.push({ inbound: 'dns-health-in', action: 'hijack-dns' });
     rules.push({ inbound: 'health-in', action: 'route', outbound: 'proxy' });
   }
-  if (dnsPolicy === 'vpn') {
-    rules.push({ inbound: 'tun-in', port: 53, action: 'hijack-dns' });
-  } else if (mode === 'bypass' && normalizedApplications.length) {
+  if (mode === 'bypass' && normalizedApplications.length) {
+    if (normalizedApplications.some(isSharedHost)) {
+      rules.push({ inbound: 'tun-in', process_name: ['svchost.exe'], port: 53, action: 'hijack-dns' });
+    }
     // Our assigned DNS peer is a local resolver, never an external destination.
     // Other DNS sockets from an excluded EXE keep their native destination.
     const octets = tunAddress.split('/')[0].split('.').map(Number);
@@ -194,6 +202,9 @@ function buildConfig({ server, applications, mode, russianSitesViaVpn = true, he
   }
   if (mode === 'bypass') {
     rules.push(...applicationRules(normalizedApplications, { inbound: 'tun-in', action: 'route', outbound: 'direct' }));
+  }
+  if (dnsPolicy === 'vpn') {
+    rules.push({ inbound: 'tun-in', port: 53, action: 'hijack-dns' });
   }
   // Capture both families for protected traffic. Only a confirmed OS setting
   // removes IPv6 addressing; strict_route guards any still-enabled transition

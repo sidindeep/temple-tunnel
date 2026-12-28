@@ -40,6 +40,7 @@ Temple Tunnel is a Windows Electron client for VLESS subscriptions and per-app t
 - For implementation, fixes, or refactoring, follow the mechanism gate in
   `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`:
   trace the scenario, correct causes at the contract owner, and justify bypasses.
+  Follow Pilot And Independent Review before replication or handoff. A pending review is not clearance.
   Apply the contract approval and SQL verification requirements in the mandatory
   code-change gate in `patterns/AGENTS_RUNTIME/03-rule-precedence.md`.
 - Verify the active project root and target identity before writes. Treat this

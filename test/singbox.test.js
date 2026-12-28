@@ -172,6 +172,45 @@ test('excluded VPN sockets keep native DNS and IPv6 before generic interception'
   assert.equal(rules.find(rule => rule.inbound === 'health-in').outbound, 'proxy');
 });
 
+test('VPN DNS keeps explicit exceptions without exposing other lookups', () => {
+  const path = 'C:\\Apps\\Game.exe';
+  for (const mode of ['full', 'selected', 'bypass']) {
+    const { dns, route } = buildConfig({ server, mode, dnsPolicy: 'vpn', healthPort: 23456,
+      applications: [{ path }], customRouting: { direct: ['nalog.ru'], proxy: ['vpn.nalog.ru'], block: ['blocked.nalog.ru'] } });
+    function resolve(domain, exe, inbound = 'tun-in') {
+      const match = dns.rules.find(rule => rule.inbound === inbound || matchesApplication(rule, exe)
+        || rule.domain_suffix?.some(s => domain === s || domain.endsWith('.' + s)));
+      return match?.server || match?.action || dns.final;
+    }
+    assert.equal(resolve('lkfl2.nalog.ru', 'svchost.exe'), 'dns-direct');
+    assert.equal(resolve('other.example', 'svchost.exe'), 'dns-proxy');
+    assert.equal(resolve('vpn.nalog.ru', 'browser.exe'), 'dns-proxy');
+    assert.equal(resolve('blocked.nalog.ru', 'browser.exe'), 'reject');
+    assert.equal(resolve('other.example', path), mode === 'bypass' ? 'dns-direct' : 'dns-proxy');
+    assert.equal(resolve('lkfl2.nalog.ru', path, 'dns-health-in'), 'dns-proxy');
+    if (mode === 'bypass') {
+      const peer = route.rules.findIndex(r => r.port === 53 && r.ip_cidr);
+      const app = route.rules.findIndex(r => matchesApplication(r, path));
+      const capture = route.rules.findIndex(r => r.port === 53 && !r.ip_cidr);
+      assert.ok(peer >= 0 && peer < app && app < capture);
+      assert.equal(route.rules[app].outbound, 'direct');
+    }
+  }
+});
+
+test('excluding a shared Windows host does not exempt other programs’ DNS', () => {
+  const host = 'C:\\Windows\\System32\\svchost.exe';
+  for (const app of [{ path: host }, { processName: 'SVCHOST.EXE' }]) {
+    const { dns, route } = buildConfig({ server, mode: 'bypass', dnsPolicy: 'vpn',
+      applications: [app], customRouting: { direct: ['nalog.ru'] } });
+    assert.equal(dns.rules.some(r => matchesApplication(r, host)), false);
+    assert.equal(dns.rules.find(r => r.domain_suffix?.includes('nalog.ru')).server, 'dns-direct');
+    assert.equal(dns.final, 'dns-proxy');
+    const capture = route.rules.findIndex(r => r.process_name?.includes('svchost.exe') && r.port === 53 && r.action === 'hijack-dns');
+    assert.ok(capture >= 0 && capture < route.rules.findIndex(r => matchesApplication(r, host)));
+  }
+});
+
 test('split routing releases global DNS filters only when IPv6 is captured or fully disabled', () => {
   for (const mode of ['selected', 'bypass']) {
     const options = { server, mode, dnsPolicy: 'routing', applications: [{ processName: 'example.exe' }] };

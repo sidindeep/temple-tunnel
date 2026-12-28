@@ -11,6 +11,10 @@ state and make the next batch obvious without hiding unfinished risks.
 
 ## Rule
 
+- Before expanding a batch apply Pilot And Independent Review in
+  `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`. Verify the selection of new
+  inputs separately from the mechanism. Carry forward the tested scope,
+  decision and unresolved findings when work resumes in another session.
 - Keep each batch tied to one product, architecture, configuration, or
   verification goal.
 - Classify the batch before editing as refactor, development, verification,

@@ -219,7 +219,7 @@
               <label>Напрямую<textarea id="routeDirect" rows="6" maxlength="65536" spellcheck="false" placeholder="example.org"></textarea></label>
               <label>Блокировать<textarea id="routeBlock" rows="6" maxlength="65536" spellcheck="false" placeholder="ads.example.net"></textarea></label>
             </div>
-            <p class="helper">Эти правила действуют во всех режимах и имеют приоритет над списками приложений и российских адресов. При пересечении списков порядок такой: блокировка → VPN → напрямую. Локальная сеть и служебные соединения VPN сохраняют прямой маршрут.</p>
+            <p class="helper">Исключённые приложения идут напрямую, даже если сайт заблокирован или направлен через VPN. Для остальных приложений правила сайтов имеют приоритет над списком российских адресов. При пересечении списков порядок такой: блокировка → VPN → напрямую. Локальная сеть и служебные соединения VPN сохраняют прямой маршрут.</p>
             <label for="dnsPreset">DNS для запросов через VPN</label>
             <select id="dnsPreset">
               <option value="legacy">Cloudflare · автоматически (HTTPS для Xray)</option>
@@ -227,9 +227,9 @@
               <option value="google">Google · DNS over HTTPS</option>
               <option value="quad9">Quad9 · DNS over HTTPS</option>
             </select>
-            <p class="helper">Политика DNS меняет разрешение имён. Прямые маршруты для российских сайтов остаются в силе. Приложения с собственным зашифрованным DNS используют маршрут самого приложения.</p>
+            <p class="helper">При любой настройке домены из списка «Напрямую» и собственные DNS-запросы исключённых приложений идут напрямую. Общие запросы Windows без имени приложения следуют правилам домена и выбранной политике. Приложения с собственным зашифрованным DNS используют маршрут самого приложения.</p>
             <label for="dnsPolicy">Куда отправлять DNS</label>
-            <select id="dnsPolicy"><option value="routing">Следовать правилам маршрутизации</option><option value="vpn">Все публичные DNS-запросы через VPN</option></select>
+            <select id="dnsPolicy"><option value="routing">Следовать правилам маршрутизации</option><option value="vpn">Через VPN, кроме явных исключений</option></select>
             <label for="ipv6Policy">IPv6 при работающем VPN</label>
             <select id="ipv6Policy"><option value="block">Перехватывать и блокировать IPv6</option><option value="tunnel">Передавать IPv6 через туннель по правилам</option></select>
             <label for="killSwitch">Kill switch — защита при отключении</label>

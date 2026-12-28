@@ -2,24 +2,16 @@
 
 Apply the whole-task gate in `03-rule-precedence.md`.
 
-For full-scope work, reuse one inventory of affected areas and entry points.
-Record evidence, exclusions, findings, and blockers. For settings, include
-owners and runtime consumers. Keep unchecked or blocked areas open. Distinguish
-search coverage from verification of fixes.
+For full scope track areas, entry points, setting owners and consumers in one
+inventory with evidence, exclusions, findings and blockers. Keep unchecked
+areas open. Search alone cannot verify a fix.
 
-Choose checks by changed behavior, affected layers, risk, and the documented
-project contract. Complete required checks, including any explicitly requested
-full test or release workflow. Use the smallest sufficient set for other tasks.
-Do not add tests for reversible, low-impact edits when they only restate the
-implementation and protect no meaningful behavior.
-
-Before a heavy run, verify the profile, scope, and likely resource use.
-Apply the mandatory authorization boundary. Use focused checks and report
-remaining gaps when a heavy run is outside the authorized scope.
-
-After relevant checks pass, repeat or broaden them only for a new change,
-failure, unresolved concern, or mandatory project gate. Respect the
-authorization boundary, report unavailable checks, and continue independent work.
+Run required checks and requested full test or release workflows. Otherwise
+choose minimal checks by behavior, layers, risk and contract. Skip tests that
+only restate trivial reversible edits. Before heavy runs verify authorization,
+profile, scope and resource use. If unauthorized, use focused checks.
+Repeat or broaden only for changes, failures, open concerns or required gates
+within scope. Report gaps and continue independent work.
 
 For behavior/architecture changes, check the pre-edit mechanism mapping, scenario
 result, invariants, and side effects under `patterns/ARCHITECTURE_AND_CODE_QUALITY.md`.
@@ -29,6 +21,10 @@ state does not prove intermediate effects safe; report live verification gaps.
 For an affected module boundary, inspect direct and indirect dependency and call paths.
 Verify through the normal entry point that success, failure, and fallback paths
 respect the contract and that any bypass stays within its documented scope.
+
+Before replication apply Pilot And Independent Review from the architecture
+pattern. Record the counterexample outcome and reviewed revision even with
+optional final review off.
 
 For consequential invariants, use controlled cases to show the check accepts a
 representative conforming case and detects a representative violation. Reuse
